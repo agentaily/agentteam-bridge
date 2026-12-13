@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentteam-bridge"
+version = "0.2.0"
+description = "Lightweight cross-OS local Bridge daemon for AgentTeam"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+e2ee = ["cryptography>=42.0"]
+
+[project.scripts]
+agentteam = "agentteam_bridge.cli:main"
+
+[project.urls]
+Homepage = "https://at.agentaily.com"
+Repository = "https://github.com/agentaily/agentteam-bridge"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"agentteam_bridge._bundled_skill" = ["SKILL.md"]
+"agentteam_bridge._bundled_skill.references" = ["*.md"]
