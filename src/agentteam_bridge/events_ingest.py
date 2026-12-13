@@ -14,6 +14,7 @@ import time
 from typing import Any, Callable, Mapping
 
 from ._http_common import json_response_tuple
+from ._store_bindings import validate_dm_conversation_id
 from .config import (
     CompanionAuthError,
     CompanionConflictError,
@@ -123,11 +124,7 @@ class InboundEventEnvelope:
             raise CompanionValidationError(f"Unsupported event priority: {priority!r}")
 
         conv_id = str(raw.get("conversationId") or "dm:default").strip() or "dm:default"
-        if conv_id != "dm:default":
-            raise CompanionForbiddenError(
-                "Only dm:default conversation is permitted on single-agent companion",
-                code="forbidden_conversation_prefix",
-            )
+        conv_id = validate_dm_conversation_id(conv_id)
 
         summary_raw = raw.get("summary")
         if summary_raw is None:
@@ -306,8 +303,12 @@ def handle_local_event_ingest(
     raw_body: bytes,
 ) -> tuple[int, list[tuple[str, str]], bytes]:
     envelope = parse_and_validate_event_body(raw_body)
+    if not store.is_conversation_active(envelope.conversation_id):
+        raise CompanionNotFoundError("Conversation not found", code="conversation_not_found")
     if coordinator.is_handed_off(envelope.conversation_id):
         raise CompanionConflictError("Session is handed off", code="session_handed_off")
+    binding = store.get_active_binding(envelope.conversation_id)
+    cwd_override = (str(binding.get("local_cwd") or "").strip() or None) if binding else None
 
     registered = store.try_register_ingested_event(
         dedup_key=envelope.dedup_key,
@@ -329,7 +330,7 @@ def handle_local_event_ingest(
 
     prompt = format_untrusted_event_prompt(envelope)
     try:
-        queued_depth = coordinator.submit_external_event(envelope, prompt)
+        queued_depth = coordinator.submit_external_event(envelope, prompt, cwd_override=cwd_override)
     except Exception:
         store.delete_ingested_event(envelope.dedup_key)
         raise

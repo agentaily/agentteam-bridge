@@ -43,9 +43,12 @@ class ControlPlaneBridgeFacade:
     def health(self) -> dict[str, Any]:
         return self._req("GET", "/local/v1/health")
 
-    def upload_media(self, raw: bytes, mime_type: str) -> dict[str, Any]:
-        payload = {"dataBase64": base64.b64encode(raw).decode("ascii"), "mimeType": mime_type}
-        return self._req("POST", "/local/v1/media", payload, (200, 201), timeout=60.0)
+    def upload_media(self, raw: bytes, mime_type: str, *, conversation_id: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"dataBase64": base64.b64encode(raw).decode("ascii"), "mimeType": mime_type}
+        qs = f"?{urlencode({'conversationId': conversation_id})}" if conversation_id else ""
+        if conversation_id:
+            payload["conversationId"] = conversation_id
+        return self._req("POST", f"/local/v1/media{qs}", payload, (200, 201), timeout=60.0)
 
     def send_message(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self._req("POST", "/local/v1/send", payload, (200, 201))
@@ -59,18 +62,22 @@ class ControlPlaneBridgeFacade:
     def publish_document(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self._req("POST", "/local/v1/documents", payload, (200, 201), timeout=60.0)
 
-    def fetch_document(self, doc_id: str) -> dict[str, Any]:
+    def fetch_document(self, doc_id: str, *, conversation_id: str | None = None) -> dict[str, Any]:
         clean_id = validate_doc_id(doc_id)
-        return self._req("GET", f"/local/v1/documents/{quote(clean_id, safe='')}", timeout=15.0)
+        qs = f"?{urlencode({'conversationId': conversation_id})}" if conversation_id else ""
+        return self._req("GET", f"/local/v1/documents/{quote(clean_id, safe='')}{qs}", timeout=15.0)
 
-    def list_apps(self) -> dict[str, Any]:
-        return self._req("GET", "/local/v1/apps")
+    def list_apps(self, *, conversation_id: str | None = None) -> dict[str, Any]:
+        qs = f"?{urlencode({'conversationId': conversation_id})}" if conversation_id else ""
+        return self._req("GET", f"/local/v1/apps{qs}")
 
-    def register_app(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        return self._req("POST", "/local/v1/apps", payload, (200, 201))
+    def register_app(self, payload: Mapping[str, Any], *, conversation_id: str | None = None) -> dict[str, Any]:
+        qs = f"?{urlencode({'conversationId': conversation_id})}" if conversation_id else ""
+        return self._req("POST", f"/local/v1/apps{qs}", payload, (200, 201))
 
-    def remove_app(self, app_id: str) -> dict[str, Any]:
-        return self._req("DELETE", f"/local/v1/apps/{quote(app_id, safe='')}")
+    def remove_app(self, app_id: str, *, conversation_id: str | None = None) -> dict[str, Any]:
+        qs = f"?{urlencode({'conversationId': conversation_id})}" if conversation_id else ""
+        return self._req("DELETE", f"/local/v1/apps/{quote(app_id, safe='')}{qs}")
 
     def session_status(self, conversation_id: str) -> dict[str, Any]:
         return self._req("GET", f"/local/v1/session/status?{urlencode({'conversationId': conversation_id})}")

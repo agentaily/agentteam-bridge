@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import re
 import shlex
+import sys
 import threading
 import time
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Mapping
 import uuid
 
 from agentteam_adapters._cli_events import build_interactive_resume_argv
@@ -55,9 +57,11 @@ class SingleSessionCoordinator:
         adapter: AgentAdapter,
         *,
         on_detached_ack: Callable[[InboundTurnTask, AdapterDeliveryAck], None] | None = None,
+        telemetry: Any = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.adapter = adapter
+        self._telemetry = telemetry
         self._clock = clock
         self._detached_cb_lock = threading.Lock()
         self._on_detached_ack = on_detached_ack
@@ -193,7 +197,13 @@ class SingleSessionCoordinator:
             item.caller_detached = True
         return AdapterDeliveryAck(accepted=True, mode="async_pending")
 
-    def submit_external_event(self, envelope: InboundEventEnvelope, prompt_text: str) -> int:
+    def submit_external_event(
+        self,
+        envelope: InboundEventEnvelope,
+        prompt_text: str,
+        *,
+        cwd_override: str | None = None,
+    ) -> int:
         lane = self._get_or_create_lane(envelope.conversation_id)
         task = InboundTurnTask(
             invocation_id=f"evt_{uuid.uuid4().hex[:12]}",
@@ -204,6 +214,7 @@ class SingleSessionCoordinator:
             media_local_paths=(),
             attached_skill=None,
             reset_generation=0,
+            cwd_override=cwd_override,
         )
         item = _QueueItem(kind="external_event", task=task, sync_wait_sec=25.0)
         with lane.cond:
@@ -364,6 +375,45 @@ class SingleSessionCoordinator:
             "cliSessionId": override_sid or rt.get("cliSessionId"),
         }
 
+    def _report_stop_failure(self, scope: str, exc: Exception) -> None:
+        raw_code = str(getattr(exc, "code", "") or type(exc).__name__)
+        err_code = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_code).strip("_")[:48] or "unknown"
+        if self._telemetry is not None:
+            try:
+                self._telemetry.emit(
+                    "at_conv_binding_lifecycle",
+                    {
+                        "action": "unbind",
+                        "adapterKind": str(getattr(self.adapter, "kind", "")),
+                        "errorCode": f"{scope}:{err_code}",
+                        "activeBindingCount": -1,
+                    },
+                )
+            except Exception:
+                pass
+        try:
+            sys.stderr.write(f"[agentteam-bridge] {scope} error={err_code}\n")
+        except Exception:
+            pass
+
+    def stop_conversation(self, conversation_id: str, *, grace_sec: float = 3.0) -> None:
+        """Stop a single conversation lane and its managed adapter process without touching siblings."""
+        cid = validate_conversation_id(conversation_id)
+        with self._lanes_lock:
+            lane = self._lanes.pop(cid, None)
+        if lane is not None:
+            with lane.cond:
+                lane.stopping = True
+                lane.cond.notify_all()
+        stop_fn = getattr(self.adapter, "stop_managed_process", None)
+        if callable(stop_fn):
+            try:
+                stop_fn(cid, grace_sec=grace_sec)
+            except Exception as exc:
+                self._report_stop_failure("stop_process_failed", exc)
+        if lane is not None and lane.worker is not None and lane.worker.is_alive() and lane.worker is not threading.current_thread():
+            lane.worker.join(timeout=3.0)
+
     def stop(self) -> None:
         self._stopped = True
         with self._lanes_lock:
@@ -376,8 +426,8 @@ class SingleSessionCoordinator:
         if callable(stop_fn):
             try:
                 stop_fn(None, grace_sec=3.0)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._report_stop_failure("stop_all_processes_failed", exc)
         for lane in lanes:
             if lane.worker is not None and lane.worker.is_alive() and lane.worker is not threading.current_thread():
                 lane.worker.join(timeout=3.0)

@@ -1,7 +1,9 @@
 """Companion secret environment isolation policy for CliExecAdapter (TD-465)."""
 from __future__ import annotations
 
-from typing import Sequence
+from contextlib import contextmanager
+import threading
+from typing import Iterator, Sequence
 
 DEFAULT_ENV_DENY_PREFIXES: tuple[str, ...] = (
     "AGENTTEAM_PAIR_",
@@ -54,4 +56,38 @@ def is_isolated_companion_env_key(key: str, *, extra_denylist: Sequence[str] = (
     return False
 
 
-__all__ = ["DEFAULT_ENV_DENY_PREFIXES", "is_isolated_companion_env_key"]
+class KeyedRefLockPool:
+    """Thread-safe keyed mutex pool that prunes idle locks when reference count drops to zero."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: dict[str, threading.Lock] = {}
+        self._refs: dict[str, int] = {}
+
+    def __len__(self) -> int:
+        with self._guard:
+            return len(self._locks)
+
+    @contextmanager
+    def acquire(self, key: str) -> Iterator[None]:
+        with self._guard:
+            lk = self._locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._locks[key] = lk
+            self._refs[key] = self._refs.get(key, 0) + 1
+        lk.acquire()
+        try:
+            yield
+        finally:
+            lk.release()
+            with self._guard:
+                rem = self._refs.get(key, 1) - 1
+                if rem <= 0:
+                    self._refs.pop(key, None)
+                    self._locks.pop(key, None)
+                else:
+                    self._refs[key] = rem
+
+
+__all__ = ["DEFAULT_ENV_DENY_PREFIXES", "KeyedRefLockPool", "is_isolated_companion_env_key"]

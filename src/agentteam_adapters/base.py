@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 from pathlib import Path
 import threading
 import time
@@ -59,6 +60,38 @@ class InboundTurnTask:
     reset_generation: int
     reply_to_msg_id: str | None = None
     quoted_ref: Mapping[str, Any] | None = None
+    cwd_override: str | None = None
+
+
+def _callable_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kwarg_name
+        for p in sig.parameters.values()
+    )
+
+
+class ScopedLiveStatusSink:
+    """Routes LiveStatusSink updates to a specific conversation_id when supported by the target."""
+
+    def __init__(self, target: LiveStatusSink, conversation_id: str) -> None:
+        self._target = target
+        self._conversation_id = str(conversation_id or "dm:default")
+        self._status_accepts_cid = _callable_accepts_kwarg(target.update_status, "conversation_id")
+        self._subagent_accepts_cid = _callable_accepts_kwarg(target.upsert_subagent, "conversation_id")
+
+    def update_status(self, **kwargs: Any) -> Mapping[str, Any]:
+        if self._status_accepts_cid and "conversation_id" not in kwargs:
+            kwargs["conversation_id"] = self._conversation_id
+        return self._target.update_status(**kwargs)
+
+    def upsert_subagent(self, **kwargs: Any) -> Mapping[str, Any]:
+        if self._subagent_accepts_cid and "conversation_id" not in kwargs:
+            kwargs["conversation_id"] = self._conversation_id
+        return self._target.upsert_subagent(**kwargs)
 
 
 @dataclass(frozen=True)

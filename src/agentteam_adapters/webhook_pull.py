@@ -135,20 +135,42 @@ class WebhookPullAdapter:
             self._cond.notify_all()
         return AdapterDeliveryAck(accepted=True, mode="async_pending")
 
-    def pull(self, *, wait_sec: float = 25.0) -> list[dict[str, Any]]:
+    def pull(
+        self,
+        *,
+        wait_sec: float = 25.0,
+        conversation_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         clamped_wait = max(0.0, min(60.0, float(wait_sec)))
+        target_cid = str(conversation_id).strip() if conversation_id else None
         deadline = time.monotonic() + clamped_wait
         with self._cond:
-            while not self._queue:
+            def _has_match() -> bool:
+                if not target_cid:
+                    return bool(self._queue)
+                return any(it.get("conversationId") == target_cid for it in self._queue)
+
+            while not _has_match():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return []
                 self._cond.wait(timeout=remaining)
             items: list[dict[str, Any]] = []
-            while self._queue:
-                it = self._queue.popleft()
-                self._inflight[str(it["invocationId"])] = it
-                items.append(dict(it))
+            if not target_cid:
+                while self._queue:
+                    it = self._queue.popleft()
+                    self._inflight[str(it["invocationId"])] = it
+                    items.append(dict(it))
+            else:
+                remaining_q: deque[dict[str, Any]] = deque()
+                while self._queue:
+                    it = self._queue.popleft()
+                    if it.get("conversationId") == target_cid:
+                        self._inflight[str(it["invocationId"])] = it
+                        items.append(dict(it))
+                    else:
+                        remaining_q.append(it)
+                self._queue = remaining_q
             return items
 
     def ack(self, invocation_id: str) -> bool:
@@ -163,9 +185,15 @@ class WebhookPullAdapter:
             return removed
 
     def reset_session(self, conversation_id: str | None = None) -> None:
+        target_cid = str(conversation_id).strip() if conversation_id else None
         with self._cond:
-            self._queue.clear()
-            self._inflight.clear()
+            if not target_cid:
+                self._queue.clear()
+                self._inflight.clear()
+            else:
+                self._queue = deque(it for it in self._queue if it.get("conversationId") != target_cid)
+                for inv_id in [k for k, v in self._inflight.items() if v.get("conversationId") == target_cid]:
+                    self._inflight.pop(inv_id, None)
             self._cond.notify_all()
 
     def health(self) -> Mapping[str, Any]:

@@ -1,6 +1,6 @@
 # agentteam-bridge
 
-Lightweight Python 3.11+ L2 local Bridge daemon (`0.2.0`) that assembles `agentteam-e2ee`, `agentteam-proxy`, `agentteam-adapters`, and `agentteam-status` to connect any local AI coding agent and local `127.0.0.1` web tools to the AgentTeam mobile client over LAN or end-to-end encrypted cloud relay.
+Lightweight Python 3.11+ L2 local Bridge daemon (`0.3.0`) that assembles `agentteam-e2ee`, `agentteam-proxy`, `agentteam-adapters`, and `agentteam-status` to connect any local AI coding agent and local `127.0.0.1` web tools to the AgentTeam mobile client over LAN or end-to-end encrypted cloud relay.
 
 ## Features
 
@@ -15,7 +15,9 @@ Lightweight Python 3.11+ L2 local Bridge daemon (`0.2.0`) that assembles `agentt
 - **Dual-surface isolation**:
   - LAN client surface (`0.0.0.0:47890`, Bearer HMAC token auth, Bonjour `_agentteam._tcp`; never mounts `/mcp`).
   - Loopback-only local control surface (`127.0.0.1:47891`, `0600` local token, rejects proxy headers, anti-DNS-Rebinding `Host` and `Origin` guards on `/mcp`).
-- **Local-first SQLite WAL store**: keeps messages, favorites, quick phrases, skills, media objects, and paired devices strictly on the user's machine (`~/.agentteam/state.db`, `0600`).
+- **Two-tier Local-First storage**:
+  - Machine tier (`~/.agentteam/`, `0700`): keys, tokens (`local-agent.token`, `event-ingest.token`), `config.json`, `paired-devices.json`, `session-bindings.json`, `skills.json`, `cli_sessions.json`, and 100% rebuildable SQLite acceleration index `cache/index.db` (`0600`), plus `fallback/` for unbound conversations.
+  - Workspace tier (`<workspace>/.agentteam/`, overridable via `--data-dir`): append-only JSONL ledgers (`ledger/conversations/dm__*.jsonl`), `media/`, immutable `documents/`, declarative `miniapps.json` and `quick-phrases.json`, and managed `.agentteam/.gitignore` (never touches host repo root `.gitignore`).
 - **Zero-coupling Skill distribution**: install via `npx skills add agentaily/agentteam-bridge` (or offline fallback `agentteam skill print` / `agentteam skill install --dest <dir> [--force]`) without hardcoding third-party agent directories.
 
 ## Installation
@@ -59,7 +61,10 @@ Global options: `--version` (`-V`), `--data-dir <dir>`, and `--control-port <por
 - `agentteam document publish --file <path> [--doc-id <id>] [--doc-type ...]` / `agentteam document list [--doc-type ...] [--json]` / `agentteam document get <docId> [--raw] [--json]` / `agentteam document delete <docId>`
 - `agentteam inbox pull [--wait 25]` / `agentteam inbox ack --id <invocationId>`
 - `agentteam skill print [--reference <name>]` / `agentteam skill install --dest <dir> [--force]`
-- `agentteam session status [--conversation <id>]` / `agentteam session handoff [--grace 10] [--reason "..."]` / `agentteam session reclaim [--session-id <sid>]` / `agentteam session reset [--conversation <id> | --all]`
+- `agentteam session bind [--new] [--conversation <id>] [--workspace <dir>] [--data-dir <wsDir>] [--relocate] [--offline] [--json]`
+- `agentteam session show [--conversation <id> | --all] [--offline] [--json]`
+- `agentteam session status [--conversation <id>]` / `agentteam session handoff [--grace 10] [--reason "..."]` / `agentteam session reclaim [--session-id <sid>]` / `agentteam session rebind --session-id <sid>` / `agentteam session reset [--conversation <id> | --all]`
+- `agentteam index rebuild [--strict] [--json]` (losslessly rebuild `~/.agentteam/cache/index.db` from Canonical files)
 - `agentteam mcp` (local stdio JSON-RPC 2.0 MCP server compatible with AGY / Claude Desktop / Cursor)
 
 ## Environment Variables

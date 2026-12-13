@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Any, Callable, Literal, Mapping, Sequence
 
-from ._cli_env import DEFAULT_ENV_DENY_PREFIXES, is_isolated_companion_env_key
+from ._cli_env import DEFAULT_ENV_DENY_PREFIXES, KeyedRefLockPool, is_isolated_companion_env_key
 from ._cli_events import (
     AUTO_PRESET_ORDER, CLI_PRESETS, AttemptResult as _AttemptResult, CliPreset,
     build_interactive_resume_argv, derive_resume_template as _derive_resume_template,
@@ -18,7 +18,9 @@ from ._cli_events import (
 from ._persistent_cli import (
     DEFAULT_POST_STEP_RESULT_WAIT_SEC, PersistentCliProcess, PersistentStepReply, PersistentTurnResult,
 )
-from .base import AdapterDeliveryAck, AdapterKind, InboundTurnTask, LiveStatusSink, TurnSettlementSlot
+from .base import (
+    AdapterDeliveryAck, AdapterKind, InboundTurnTask, LiveStatusSink, ScopedLiveStatusSink, TurnSettlementSlot,
+)
 from .session_lock import (
     ProcessScannerFn, SessionConflictError, SessionConflictInfo, SessionLockLease, SessionOwnershipGuard,
 )
@@ -69,60 +71,51 @@ class CliExecAdapter:
             self._preset: str | None = preset.strip().lower()
         else:
             self._preset = None
-
-        self._argv_template: list[str] | None = (
-            validate_argv_seq(argv_template, "argv_template") if argv_template is not None else None
-        )
+        self._argv_template: list[str] | None = validate_argv_seq(argv_template, "argv_template") if argv_template is not None else None
         self._resume_argv_template: list[str] | None = (
             validate_argv_seq(resume_argv_template, "resume_argv_template", require_session_placeholder=True)
-            if resume_argv_template is not None
-            else None
+            if resume_argv_template is not None else None
         )
         if input_mode is not None and input_mode not in ("argv", "stdin"):
             raise ValueError(f"Unsupported input_mode: {input_mode!r}")
         if execution_mode not in ("oneshot", "persistent_stream"):
             raise ValueError(f"Unsupported execution_mode: {execution_mode!r}")
-
-        self._cwd = cwd
-        self._explicit_input_mode = input_mode
+        self._cwd, self._explicit_input_mode = cwd, input_mode
         self._execution_mode: Literal["oneshot", "persistent_stream"] = execution_mode
         self._extra_flags = validate_extra_flags(extra_flags)
         if isinstance(env_denylist, (str, bytes)):
             raise ValueError("env_denylist must be a sequence of environment variable names or prefixes")
         self._env_denylist = tuple(str(k).strip() for k in (env_denylist or ()) if str(k).strip())
-        self._live_status = live_status
-        self._settlement_lookup = settlement_lookup
-        self._on_async_result = on_async_result
-        self._on_step_reply = on_step_reply
+        self._live_status, self._settlement_lookup = live_status, settlement_lookup
+        self._on_async_result, self._on_step_reply = on_async_result, on_step_reply
         self._post_step_result_wait_sec = max(0.05, float(post_step_result_wait_sec))
-        self._clock = clock
-        self._process_factory = process_factory
-
-        if session_store is not None:
-            self._session_store: CliSessionStore = session_store
-        elif session_store_path is not None:
-            self._session_store = FileCliSessionStore(session_store_path, clock=clock)
-        else:
-            self._session_store = InMemoryCliSessionStore(clock=clock)
-
+        self._clock, self._process_factory = clock, process_factory
+        self._session_store: CliSessionStore = (
+            session_store if session_store is not None
+            else (FileCliSessionStore(session_store_path, clock=clock) if session_store_path is not None else InMemoryCliSessionStore(clock=clock))
+        )
         if ownership_guard is not None:
             self._ownership_guard: SessionOwnershipGuard | None = ownership_guard
         elif lock_dir is not None:
             self._ownership_guard = SessionOwnershipGuard(lock_dir, process_scanner=process_scanner, clock=clock)
         elif session_store_path is not None and execution_mode == "persistent_stream":
-            default_locks = Path(session_store_path).expanduser().parent / "locks"
-            self._ownership_guard = SessionOwnershipGuard(default_locks, process_scanner=process_scanner, clock=clock)
+            self._ownership_guard = SessionOwnershipGuard(Path(session_store_path).expanduser().parent / "locks", process_scanner=process_scanner, clock=clock)
         else:
             self._ownership_guard = None
-
-        # Level 1 locks (never held across persistent wait_turn); Level 2: _active_lock
-        self._oneshot_lock = threading.Lock()
-        self._persistent_spawn_lock = threading.Lock()
-        self._active_lock = threading.Lock()
+        # Level 1 locks (per-conversation oneshot lock; never held across persistent wait_turn); Level 2: _active_lock
+        self._oneshot_locks = KeyedRefLockPool()
+        self._persistent_spawn_lock, self._active_lock = threading.Lock(), threading.Lock()
         self._active_procs: dict[str, tuple[str, Any]] = {}
         self._persistent_procs: dict[str, PersistentCliProcess] = {}
-        self._global_reset_epoch: int = 0
-        self._conv_reset_epochs: dict[str, int] = {}
+        self._global_reset_epoch, self._conv_reset_epochs = 0, {}
+        self._on_session_id_changed: Callable[[str, str, str], None] | None = None
+
+    def set_on_session_id_changed(self, cb: Callable[[str, str, str], None] | None) -> None:
+        with self._active_lock:
+            self._on_session_id_changed = cb
+
+    def _scoped_live_status(self, conv_id: str) -> LiveStatusSink | None:
+        return ScopedLiveStatusSink(self._live_status, conv_id) if self._live_status is not None else None
 
     def set_reply_callbacks(
         self, *, on_step_reply: Callable[[PersistentStepReply], None] | None = None,
@@ -262,29 +255,35 @@ class CliExecAdapter:
         self, argv: list[str], env: dict[str, str], task: InboundTurnTask, deadline: float, input_mode: Literal["argv", "stdin"]
     ) -> _AttemptResult:
         return run_oneshot_subprocess(
-            argv=argv,
-            env=env,
-            cwd=self._cwd,
-            task=task,
-            deadline=deadline,
-            input_mode=input_mode,
-            live_status=self._live_status,
-            active_lock=self._active_lock,
-            active_procs=self._active_procs,
-            process_factory=self._process_factory,
+            argv=argv, env=env, cwd=task.cwd_override or self._cwd, task=task, deadline=deadline,
+            input_mode=input_mode, live_status=self._scoped_live_status(task.conversation_id),
+            active_lock=self._active_lock, active_procs=self._active_procs, process_factory=self._process_factory,
         )
 
     def _epoch_snapshot(self, conversation_id: str) -> tuple[int, int]:
         with self._active_lock:
             return self._global_reset_epoch, self._conv_reset_epochs.get(conversation_id, 0)
 
+    def _notify_session_id_changed(self, conversation_id: str, session_id: str, preset_name: str) -> None:
+        with self._active_lock:
+            cb = self._on_session_id_changed
+        if cb is not None:
+            try:
+                cb(conversation_id, session_id, preset_name)
+            except Exception:
+                pass
+
     def _persist_session_id(self, conversation_id: str, session_id: str | None, preset_name: str, start_epoch: tuple[int, int]) -> None:
-        if session_id is None or self._epoch_snapshot(conversation_id) != start_epoch:
+        if session_id is None:
             return
-        try:
-            self._session_store.set(conversation_id, session_id, adapter_preset=preset_name)
-        except ValueError:
-            pass
+        with self._active_lock:
+            if (self._global_reset_epoch, self._conv_reset_epochs.get(conversation_id, 0)) != start_epoch:
+                return
+            try:
+                self._session_store.set(conversation_id, session_id, adapter_preset=preset_name)
+            except ValueError:
+                return
+        self._notify_session_id_changed(conversation_id, session_id, preset_name)
 
     def _settle_turn_ack(self, task: InboundTurnTask, blocks: Sequence[dict[str, Any]], final_text: str) -> AdapterDeliveryAck:
         if not self._claim_sync_slot(task.invocation_id):
@@ -317,9 +316,11 @@ class CliExecAdapter:
                 binary_name=self._binary_name_for(preset_name, template), managed_pids=self._managed_pids(),
             )
         start_epoch = self._epoch_snapshot(conv_id)
+        scoped_sink = self._scoped_live_status(conv_id)
         proc = PersistentCliProcess(
-            argv=argv, env=env, cwd=self._cwd, lease=lease,
-            extract_session_id=extract_session_id_from_event, handle_event=self._handle_ndjson_event,
+            argv=argv, env=env, cwd=task.cwd_override or self._cwd, lease=lease,
+            extract_session_id=extract_session_id_from_event,
+            handle_event=lambda ev, rt, at, dt, rb, eh: handle_ndjson_event(scoped_sink, ev, rt, at, dt, rb, eh),
             on_session_id=lambda sid: self._persist_session_id(conv_id, sid, preset_name, start_epoch),
             process_factory=self._process_factory,
         )
@@ -338,10 +339,11 @@ class CliExecAdapter:
         if proc is not None:
             proc.stop(grace_sec=grace_sec)
 
-    def _reset_live_status_idle(self) -> None:
-        if self._live_status is not None:
+    def _reset_live_status_idle(self, conv_id: str = "dm:default") -> None:
+        sink = self._scoped_live_status(conv_id)
+        if sink is not None:
             try:
-                self._live_status.update_status(phase="idle", activity="")
+                sink.update_status(phase="idle", activity="")
             except Exception:
                 pass
 
@@ -434,7 +436,7 @@ class CliExecAdapter:
 
         self._persist_session_id(conv_id, turn_res.extracted_session_id or proc.cli_session_id, preset_name, start_epoch)
         if not turn_res.has_more_pending:
-            self._reset_live_status_idle()
+            self._reset_live_status_idle(conv_id)
         res_blocks, res_text = turn_res.residual_blocks(), turn_res.residual_text()
         if turn_res.delivered_step_count > 0 and not res_blocks and not res_text:
             mode: Literal["sync_replied", "async_pending"] = "sync_replied" if self._claim_sync_slot(task.invocation_id) else "async_pending"
@@ -461,7 +463,7 @@ class CliExecAdapter:
         if is_persistent:
             return self._deliver_persistent(task, preset_name, fresh_tpl, resume_tpl, env, sync_wait_sec)
 
-        with self._oneshot_lock:
+        with self._oneshot_locks.acquire(task.conversation_id):
             start_epoch = self._epoch_snapshot(task.conversation_id)
             used_session_id = self._stored_resume_id(task.conversation_id, preset_name, resume_tpl)
             chosen_tpl = resume_tpl if (used_session_id and resume_tpl is not None) else fresh_tpl
@@ -550,7 +552,11 @@ class CliExecAdapter:
         if sid is None:
             raise ValueError("Invalid cli_session_id")
         resolved = self._resolve_templates(persistent=(self._execution_mode == "persistent_stream"))
-        self._session_store.set(cid, sid, adapter_preset=resolved[0] if resolved else (self._preset or "custom"))
+        preset_name = resolved[0] if resolved else (self._preset or "custom")
+        with self._active_lock:
+            self._conv_reset_epochs[cid] = self._conv_reset_epochs.get(cid, 0) + 1
+            self._session_store.set(cid, sid, adapter_preset=preset_name)
+        self._notify_session_id_changed(cid, sid, preset_name)
         return sid
 
     def cancel(self, invocation_id: str) -> bool:
@@ -570,16 +576,17 @@ class CliExecAdapter:
             with self._active_lock:
                 self._conv_reset_epochs[cid] = self._conv_reset_epochs.get(cid, 0) + 1
                 procs = [proc for _, (p_cid, proc) in self._active_procs.items() if p_cid == cid]
+                self._session_store.delete(cid)
             self._drop_persistent_process(cid, grace_sec=3.0)
-            self._session_store.delete(cid)
             _terminate_procs(procs)
             return
         with self._active_lock:
             self._global_reset_epoch += 1
+            self._conv_reset_epochs.clear()
             procs = [proc for _, proc in self._active_procs.values()]
             self._active_procs.clear()
+            self._session_store.clear()
         self.stop_managed_process(None, grace_sec=3.0)
-        self._session_store.clear()
         _terminate_procs(procs)
 
     def health(self) -> Mapping[str, Any]:
@@ -588,12 +595,6 @@ class CliExecAdapter:
 
 
 __all__ = [
-    "AUTO_PRESET_ORDER",
-    "CLI_PRESETS",
-    "CliExecAdapter",
-    "CliPreset",
-    "DEFAULT_ENV_DENY_PREFIXES",
-    "extract_session_id_from_event",
-    "is_isolated_companion_env_key",
-    "validate_extra_flags",
+    "AUTO_PRESET_ORDER", "CLI_PRESETS", "CliExecAdapter", "CliPreset", "DEFAULT_ENV_DENY_PREFIXES",
+    "extract_session_id_from_event", "is_isolated_companion_env_key", "validate_extra_flags",
 ]

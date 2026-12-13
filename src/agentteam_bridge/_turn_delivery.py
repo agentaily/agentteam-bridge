@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
+import sys
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -59,10 +61,12 @@ class TurnDeliveryBridge:
         self._telemetry = telemetry
         self._clock = clock
         self._max_contexts = max(64, int(max_contexts))
+        self._adapter_kind: str = ""
         self._lock = threading.Lock()
         self._contexts: dict[str, TrackedTurnContext] = {}
 
     def bind_adapter(self, adapter: Any) -> None:
+        self._adapter_kind = str(getattr(adapter, "kind", "") or "")
         set_cbs = getattr(adapter, "set_reply_callbacks", None)
         if callable(set_cbs):
             set_cbs(on_step_reply=self.handle_step_reply, on_async_result=self.handle_async_result)
@@ -72,6 +76,31 @@ class TurnDeliveryBridge:
             bound = bool(has_fn()) if callable(has_fn) else getattr(adapter, "_settlement_lookup", None) is not None
             if not bound:
                 set_lookup(self._get_settlement_slot)
+        set_sid_cb = getattr(adapter, "set_on_session_id_changed", None)
+        if callable(set_sid_cb):
+            set_sid_cb(self._handle_cli_session_id_changed)
+
+    def _handle_cli_session_id_changed(self, conversation_id: str, cli_session_id: str, adapter_preset: str) -> None:
+        update_fn = getattr(self._store, "update_binding_cli_session_id", None)
+        if callable(update_fn):
+            try:
+                update_fn(conversation_id, cli_session_id, adapter_preset=adapter_preset, ignore_missing=True)
+            except Exception as exc:
+                raw_code = str(getattr(exc, "code", "") or type(exc).__name__)
+                err_code = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_code).strip("_")[:48] or "unknown"
+                self._emit_telemetry(
+                    "at_conv_binding_lifecycle",
+                    {
+                        "action": "rebind",
+                        "adapterKind": self._adapter_kind,
+                        "errorCode": f"binding_sync_failed:{err_code}",
+                        "activeBindingCount": -1,
+                    },
+                )
+                try:
+                    sys.stderr.write(f"[agentteam-bridge] binding_sync_failed error={err_code}\n")
+                except Exception:
+                    pass
 
     def bind_coordinator(self, coordinator: Any) -> None:
         set_cb = getattr(coordinator, "set_on_detached_ack", None)
@@ -120,13 +149,13 @@ class TurnDeliveryBridge:
                 except Exception:
                     pass
 
-    def _reset_live_status_idle(self) -> None:
+    def _reset_live_status_idle(self, conversation_id: str = "dm:default") -> None:
         try:
-            self._live_status.update_status(phase="idle", activity="")
+            self._live_status.update_status(phase="idle", activity="", conversation_id=conversation_id)
         except Exception:
             pass
         try:
-            self._broadcast_ws_event({"type": "live_status_updated", "phase": "idle"})
+            self._broadcast_ws_event({"type": "live_status_updated", "conversationId": conversation_id, "phase": "idle"})
         except Exception:
             pass
 
@@ -254,7 +283,7 @@ class TurnDeliveryBridge:
         eof = bool(getattr(res, "eof", False))
         has_more = bool(getattr(res, "has_more_pending", False))
         if (not timed_out and not has_more) or eof:
-            self._reset_live_status_idle()
+            self._reset_live_status_idle(ctx.conversation_id if ctx is not None else "dm:default")
 
     def handle_detached_ack(self, task: InboundTurnTask, ack: AdapterDeliveryAck) -> None:
         ctx = self._get_context(task.invocation_id)

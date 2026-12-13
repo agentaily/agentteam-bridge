@@ -237,6 +237,7 @@ def handle_device_self_revoke(
             pass
     if adapter is not None and not has_active_paired_devices(store):
         reset_adapter_session(adapter)
+        store.clear_binding_cli_session_id(None)
     return json_response_tuple(
         200,
         {

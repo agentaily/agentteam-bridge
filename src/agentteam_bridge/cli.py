@@ -10,55 +10,39 @@ import signal
 import sys
 import threading
 from typing import Any, Sequence
+from urllib.parse import urlencode
 
 from agentteam_adapters import ADAPTER_KINDS, AUTO_PRESET_ORDER, CLI_PRESETS, create_adapter
 from agentteam_e2ee.crypto import resolve_crypto_backend
 from agentteam_e2ee.pairing import PairingManager
-from agentteam_proxy import (
-    MiniAppRegistry,
-    ProcessSupervisor,
-    ReverseProxyEngine,
-    StaticAppServer,
-)
+from agentteam_proxy import StaticAppServer
 
 from . import __version__
 from ._cli_devices import (
-    CliArgumentConflictError,
-    ControlPlaneUnreachableError,
-    cmd_devices,
-    cmd_pair,
-    control_request,
-    emit_cli_error,
-    resolve_control_port_from_args,
+    CliArgumentConflictError, ControlPlaneUnreachableError, cmd_conversations, cmd_devices,
+    cmd_pair, control_request, emit_cli_error, resolve_control_port_from_args, resolve_conversation_id_arg,
 )
 from ._cli_documents import cmd_document
 from ._cli_mcp import cmd_mcp
 from ._cli_parser import build_parser
 from ._cli_send import cmd_send, load_json_or_file
-from ._cli_session import cmd_session
+from ._cli_session import cmd_index, cmd_session
 from ._cli_skill import cmd_skill
 from ._relay_bridge import CompanionRelayRunner
 from .bonjour import BonjourAdvertiser
 from .config import (
-    DEFAULT_CONTROL_HOST,
-    DEFAULT_CONTROL_PORT,
-    DEFAULT_LAN_HOST,
-    DEFAULT_LAN_PORT,
-    CompanionError,
-    CompanionNotFoundError,
-    CompanionValidationError,
-    ConfigStore,
-    redact_config_for_display,
-    redact_config_value,
-    validate_agent_display_name,
+    DEFAULT_CONTROL_HOST, DEFAULT_CONTROL_PORT, DEFAULT_LAN_HOST, DEFAULT_LAN_PORT,
+    CompanionError, CompanionNotFoundError, CompanionValidationError, ConfigStore,
+    redact_config_for_display, redact_config_value, validate_agent_display_name,
 )
-from .documents_store import DocumentStore
+from .index_rebuilder import IndexRebuilder
 from .lan_server import LanServer
 from .live_status import LiveStatusStore
 from .local_control_server import LocalControlServer
 from .session_coordinator import SingleSessionCoordinator
 from .store import CompanionStore
 from .telemetry import ZeroPIITelemetry
+from .workspace_storage import WorkspaceStorageManager
 
 
 def _parse_env_bool(env_name: str) -> bool | None:
@@ -81,24 +65,6 @@ def _detect_auto_adapter() -> str:
 
 
 _control_request = control_request
-
-
-def _build_miniapps_stack(
-    data_dir: Path,
-    *,
-    forbidden_ports: frozenset[int],
-    telemetry: ZeroPIITelemetry,
-) -> tuple[MiniAppRegistry, StaticAppServer, ReverseProxyEngine, ProcessSupervisor]:
-    """Assemble the agentteam-proxy miniapps engine stack."""
-    registry = MiniAppRegistry(data_dir / "apps.json", forbidden_ports=forbidden_ports)
-    static_srv = StaticAppServer(telemetry_cb=telemetry.emit)
-    supervisor = ProcessSupervisor(telemetry_cb=telemetry.emit)
-    reverse_proxy = ReverseProxyEngine(
-        supervisor=supervisor,
-        forbidden_ports=forbidden_ports,
-        telemetry_cb=telemetry.emit,
-    )
-    return registry, static_srv, reverse_proxy, supervisor
 
 
 def _cmd_init(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
@@ -239,17 +205,18 @@ def _cmd_start(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
         )
     )
 
-    store = CompanionStore(cfg_store.data_dir / "state.db")
+    telemetry = ZeroPIITelemetry()
+    rebuilder = IndexRebuilder(cfg_store.data_dir, telemetry=telemetry)
+    rebuilder.ensure_ready()
+    store = CompanionStore(cfg_store.data_dir / "cache" / "index.db")
     live_status = LiveStatusStore()
     pairing = PairingManager()
-    telemetry = ZeroPIITelemetry()
     forbidden_ports = frozenset({lan_port, control_port, DEFAULT_LAN_PORT, DEFAULT_CONTROL_PORT})
-    registry, static_srv, reverse_proxy, supervisor = _build_miniapps_stack(
-        cfg_store.data_dir,
-        forbidden_ports=forbidden_ports,
-        telemetry=telemetry,
+    ws_mgr = WorkspaceStorageManager(
+        cfg_store.data_dir, store, forbidden_ports=forbidden_ports, telemetry=telemetry
     )
-    document_store = DocumentStore(cfg_store.data_dir / "documents", telemetry_cb=telemetry.emit)
+    store.ensure_default_binding(title=eff_display_name, adapter_kind=eff_adapter)
+    static_srv = StaticAppServer(telemetry_cb=telemetry.emit)
 
     lan_holder: list[LanServer | None] = [None]
 
@@ -265,7 +232,7 @@ def _cmd_start(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
         session_store_path=cfg_store.data_dir / "cli_sessions.json",
         lock_dir=cfg_store.data_dir / "locks",
     )
-    coordinator = SingleSessionCoordinator(adapter)
+    coordinator = SingleSessionCoordinator(adapter, telemetry=telemetry)
     lan_srv = LanServer(
         host=lan_host,
         port=lan_port,
@@ -274,12 +241,9 @@ def _cmd_start(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
         live_status=live_status,
         pairing=pairing,
         adapter=adapter,
-        miniapp_registry=registry,
         static_server=static_srv,
-        document_store=document_store,
-        reverse_proxy=reverse_proxy,
-        supervisor=supervisor,
         coordinator=coordinator,
+        workspace_storage=ws_mgr,
         telemetry=telemetry,
         agent_display_name_override=display_name_override,
         adapter_override=adapter_override,
@@ -303,10 +267,8 @@ def _cmd_start(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
         pairing=pairing,
         adapter=adapter,
         lan_server=lan_srv,
-        miniapp_registry=registry,
-        supervisor=supervisor,
-        document_store=document_store,
         coordinator=coordinator,
+        workspace_storage=ws_mgr,
         relay_runner=relay_runner,
         telemetry=telemetry,
         agent_display_name_override=display_name_override,
@@ -360,18 +322,25 @@ def _cmd_start(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
     try:
         while not stop_ev.is_set():
             stop_ev.wait(timeout=5.0)
-            if supervisor is not None and hasattr(supervisor, "sweep_idle"):
-                try:
-                    supervisor.sweep_idle()
-                except Exception:
-                    pass
+            ws_mgr.sweep_idle_all()
     finally:
         bonjour.stop()
         relay_runner.stop()
-        if supervisor is not None and hasattr(supervisor, "shutdown_all"):
-            supervisor.shutdown_all()
+        ws_mgr.shutdown_all()
         ctrl_srv.stop()
         lan_srv.stop()
+        try:
+            store.set_index_meta("canonical_fingerprint", rebuilder.compute_canonical_fingerprint())
+        except Exception as exc:
+            telemetry.emit(
+                "at_canonical_write_result",
+                {
+                    "resourceKind": "index_meta",
+                    "storageTier": "machine",
+                    "outcome": "error",
+                    "errorCode": str(getattr(exc, "code", "") or type(exc).__name__),
+                },
+            )
         store.close()
         telemetry.close()
         pid_path.unlink(missing_ok=True)
@@ -452,9 +421,11 @@ def _cmd_doctor(cfg_store: ConfigStore) -> int:
 _cmd_pair = cmd_pair
 _cmd_send = cmd_send
 _cmd_devices = cmd_devices
+_cmd_conversations = cmd_conversations
 _cmd_document = cmd_document
 _cmd_skill = cmd_skill
 _cmd_session = cmd_session
+_cmd_index = cmd_index
 _cmd_mcp = cmd_mcp
 
 
@@ -495,11 +466,13 @@ def _cmd_status(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
         )
         return 0
 
+    eff_conv = resolve_conversation_id_arg(getattr(args, "conversation", None))
     body: dict[str, Any] = {
         "phase": args.phase,
         "activity": args.activity or "",
         "detail": args.detail or "",
         "ttlSec": 30.0 if args.ttl is None else args.ttl,
+        "conversationId": eff_conv,
     }
     if args.tool_name:
         body["toolName"] = args.tool_name
@@ -511,6 +484,7 @@ def _cmd_status(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
 
 
 def _cmd_subagent(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
+    eff_conv = resolve_conversation_id_arg(getattr(args, "conversation", None))
     body: dict[str, Any] = {
         "id": args.id,
         "role": args.role,
@@ -519,6 +493,7 @@ def _cmd_subagent(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
         "detail": args.detail or "",
         "model": args.model or "",
         "branch": args.branch or "",
+        "conversationId": eff_conv,
     }
     if args.depth is not None:
         body["depth"] = args.depth
@@ -537,16 +512,18 @@ def _cmd_subagent(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
 
 def _cmd_app(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
     act = args.app_action
+    eff_conv = resolve_conversation_id_arg(getattr(args, "conversation", None))
+    qs = f"?{urlencode({'conversationId': eff_conv})}" if eff_conv != "dm:default" else ""
     if act == "list":
-        st, data = _control_request(cfg_store, "GET", "/local/v1/apps")
+        st, data = _control_request(cfg_store, "GET", f"/local/v1/apps{qs}")
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0 if st == 200 else 1
     if act == "remove":
-        st, data = _control_request(cfg_store, "DELETE", f"/local/v1/apps/{args.id}")
+        st, data = _control_request(cfg_store, "DELETE", f"/local/v1/apps/{args.id}{qs}")
         print(json.dumps(data, ensure_ascii=False))
         return 0 if st == 200 else 1
     if act == "status":
-        st, data = _control_request(cfg_store, "GET", "/local/v1/apps")
+        st, data = _control_request(cfg_store, "GET", f"/local/v1/apps{qs}")
         if st != 200:
             print(json.dumps(data, ensure_ascii=False))
             return 1
@@ -575,7 +552,7 @@ def _cmd_app(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
             manifest["idleSleepSec"] = int(args.idle_sleep)
         else:
             return emit_cli_error("invalid_request", "Either --static-dir or --upstream is required.", exit_code=2)
-        st, data = _control_request(cfg_store, "POST", "/local/v1/apps", manifest)
+        st, data = _control_request(cfg_store, "POST", f"/local/v1/apps{qs}", manifest)
         print(json.dumps(data, ensure_ascii=False))
         return 0 if st == 201 else 1
     return 2
@@ -584,10 +561,14 @@ def _cmd_app(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
 def _cmd_inbox(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
     if args.inbox_action == "pull":
         wait_sec = max(0.0, min(60.0, float(args.wait)))
+        qs_params: dict[str, Any] = {"timeout": wait_sec}
+        eff_conv = resolve_conversation_id_arg(getattr(args, "conversation", None), default="")
+        if eff_conv:
+            qs_params["conversationId"] = eff_conv
         st, data = _control_request(
             cfg_store,
             "GET",
-            f"/local/v1/inbox/pull?timeout={wait_sec}",
+            f"/local/v1/inbox/pull?{urlencode(qs_params)}",
             timeout=wait_sec + 10.0,
         )
         print(json.dumps(data, ensure_ascii=False))
@@ -615,6 +596,8 @@ def _dispatch_command(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
         return _cmd_pair(args, cfg_store)
     if cmd == "devices":
         return _cmd_devices(args, cfg_store)
+    if cmd == "conversations":
+        return _cmd_conversations(args, cfg_store)
     if cmd == "send":
         return _cmd_send(args, cfg_store)
     if cmd == "status":
@@ -631,6 +614,8 @@ def _dispatch_command(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
         return _cmd_skill(args)
     if cmd == "session":
         return _cmd_session(args, cfg_store)
+    if cmd == "index":
+        return _cmd_index(args, cfg_store)
     if cmd == "mcp":
         return _cmd_mcp(args, cfg_store)
     return 2

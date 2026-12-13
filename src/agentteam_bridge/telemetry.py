@@ -19,6 +19,25 @@ ALLOWED_TELEMETRY_FIELDS: Mapping[str, frozenset[str]] = {
     "at_miniapp_lifecycle": frozenset({"action", "elapsedMs", "activeManagedCount"}),
     "at_relay_tunnel_state": frozenset({"fromState", "toState", "reasonCode", "backoffSec"}),
     "at_security_guard_blocked": frozenset({"guardLayer", "reasonCode", "httpStatus"}),
+    "at_conv_binding_lifecycle": frozenset({"action", "adapterKind", "errorCode", "activeBindingCount"}),
+    "at_conv_isolation_guard": frozenset({"guardLayer", "outcome"}),
+    "at_workspace_binding_storage": frozenset({"action", "storageTier", "workspaceStatus", "errorCode"}),
+    "at_workspace_isolation_guard": frozenset({"guardLayer", "resourceKind", "outcome"}),
+    "at_storage_index_rebuild": frozenset(
+        {
+            "trigger",
+            "outcome",
+            "workspacesScanned",
+            "missingWorkspaces",
+            "messagesRestored",
+            "mediaRestored",
+            "documentsRestored",
+            "skippedLines",
+            "elapsedMs",
+            "errorCode",
+        }
+    ),
+    "at_canonical_write_result": frozenset({"resourceKind", "storageTier", "outcome", "errorCode"}),
 }
 
 

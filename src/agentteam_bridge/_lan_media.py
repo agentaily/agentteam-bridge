@@ -32,6 +32,29 @@ _MEDIA_GET_RE = re.compile(r"^/api/v1/media/([^/]+)$")
 _FAV_DEL_RE = re.compile(r"^/api/v1/favorites/([^/]+)$")
 _SKILL_DEL_RE = re.compile(r"^/api/v1/modules/skills/([^/]+)$")
 _QP_DEL_RE = re.compile(r"^/api/v1/modules/quick-phrases/([^/]+)$")
+_LOCAL_APP_DEL_RE = re.compile(r"^/local/v1/apps/([^/]+)$")
+
+
+def extract_request_conversation_id(
+    query: Mapping[str, Any] | None,
+    headers: Any,
+    body_dict: Mapping[str, Any] | None = None,
+) -> tuple[str | None, str]:
+    """Resolve conversationId with priority: ?conversationId= > X-AgentTeam-Conversation-Id > body > dm:default."""
+    if isinstance(query, Mapping):
+        raw_q = query.get("conversationId")
+        val = (raw_q[0] if raw_q else "") if isinstance(raw_q, (list, tuple)) else (raw_q or "")
+        if str(val).strip():
+            clean = str(val).strip()
+            return clean, clean
+    hdr_val = get_single_header(headers, "x-agentteam-conversation-id")
+    if hdr_val and str(hdr_val).strip():
+        clean = str(hdr_val).strip()
+        return clean, clean
+    if isinstance(body_dict, Mapping) and str(body_dict.get("conversationId") or "").strip():
+        clean = str(body_dict["conversationId"]).strip()
+        return clean, clean
+    return None, "dm:default"
 
 
 def extract_text_from_blocks(blocks: Sequence[Mapping[str, Any]]) -> str:
@@ -65,8 +88,10 @@ def _extract_media_id_from_ref(raw_ref: Any) -> str:
 def resolve_inbound_media_paths(
     store: CompanionStore,
     blocks: Sequence[Mapping[str, Any]],
+    *,
+    conversation_id: str | None = None,
 ) -> tuple[str, ...]:
-    """Resolve media:// or /api/v1/media/<id> refs to verified store.media_dir file paths (fail-closed 404)."""
+    """Resolve media:// or /api/v1/media/<id> refs to verified media file paths (fail-closed 404)."""
     resolved: list[str] = []
     seen: set[str] = set()
     for blk in blocks:
@@ -80,7 +105,11 @@ def resolve_inbound_media_paths(
             media_id = _extract_media_id_from_ref(payload.get("url"))
         if not media_id:
             raise CompanionNotFoundError("Media not found", code="media_not_found")
-        _, path = store.get_media(media_id)
+        _, path = (
+            store.get_media(media_id, conversation_id=conversation_id)
+            if conversation_id is not None
+            else store.get_media(media_id)
+        )
         path_str = str(path)
         if path_str not in seen:
             seen.add(path_str)
@@ -129,8 +158,12 @@ def handle_media_upload(
     store: CompanionStore,
     headers: Any,
     body: bytes,
+    *,
+    query: Mapping[str, Any] | None = None,
+    workspace_storage: Any = None,
 ) -> tuple[int, list[tuple[str, str]], bytes]:
     ctype = (get_single_header(headers, "content-type") or "").strip()
+    body_dict: Mapping[str, Any] | None = None
     if ctype.lower().startswith("multipart/form-data"):
         msg = BytesParser(policy=email_default_policy).parsebytes(
             f"Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1") + body
@@ -147,6 +180,7 @@ def handle_media_upload(
             raise CompanionValidationError("Multipart upload missing file part")
     else:
         data = parse_json_body(body)
+        body_dict = data
         b64 = data.get("dataBase64")
         if not isinstance(b64, str) or not b64.strip():
             raise CompanionValidationError("dataBase64 is required")
@@ -156,7 +190,11 @@ def handle_media_upload(
             raise CompanionValidationError("Invalid dataBase64 encoding") from exc
         mime_type = str(data.get("mimeType") or "application/octet-stream")
 
-    rec = store.save_media(raw_bytes=raw_bytes, mime_type=mime_type)
+    if workspace_storage is not None:
+        _, eff_cid = extract_request_conversation_id(query, headers, body_dict)
+        rec = store.save_media(raw_bytes=raw_bytes, mime_type=mime_type, conversation_id=eff_cid)
+    else:
+        rec = store.save_media(raw_bytes=raw_bytes, mime_type=mime_type)
     return json_response_tuple(
         201,
         {
@@ -176,8 +214,15 @@ def handle_media_get(
     store: CompanionStore,
     media_id: str,
     headers: Any,
+    *,
+    query: Mapping[str, Any] | None = None,
+    workspace_storage: Any = None,
 ) -> tuple[int, list[tuple[str, str]], bytes]:
-    rec, path = store.get_media(media_id)
+    if workspace_storage is not None:
+        explicit_cid, _ = extract_request_conversation_id(query, headers)
+        rec, path = store.get_media(media_id, conversation_id=explicit_cid)
+    else:
+        rec, path = store.get_media(media_id)
     data = path.read_bytes()
     total = len(data)
     base_mime = rec.mime_type.split(";", 1)[0].strip().lower()
@@ -288,17 +333,60 @@ def handle_miniapp_http_virtual(
         proxied.close()
 
 
+def handle_local_apps_route(
+    method: str,
+    path: str,
+    query: Mapping[str, Any],
+    headers: Any,
+    body: bytes,
+    *,
+    workspace_storage: Any = None,
+    miniapp_registry: Any = None,
+    supervisor: Any = None,
+) -> tuple[int, list[tuple[str, str]], bytes]:
+    data: dict[str, Any] | None = parse_json_body(body) if (path == "/local/v1/apps" and method == "POST") else None
+    _, eff_cid = extract_request_conversation_id(query, headers, data)
+    reg = workspace_storage.get_miniapp_registry(eff_cid) if workspace_storage is not None else miniapp_registry
+    sup = workspace_storage.get_miniapp_supervisor(eff_cid) if workspace_storage is not None else supervisor
+    if reg is None:
+        raise CompanionUnavailableError("Mini-app registry unavailable", code="service_unavailable")
+    if path == "/local/v1/apps":
+        if method == "GET":
+            return handle_list_apps(reg, sup)
+        if method == "POST":
+            assert data is not None
+            spec = reg.register_app(data, overwrite=True)
+            app_out: dict[str, Any] = {"id": spec.id, "title": spec.title, "mode": spec.mode}
+            return json_response_tuple(201, {"ok": True, "app": app_out})
+    m_del = _LOCAL_APP_DEL_RE.fullmatch(path)
+    if m_del and method == "DELETE":
+        app_id = unquote(m_del.group(1))
+        if sup is not None:
+            sup.stop_app(app_id)
+        removed = reg.remove_app(app_id)
+        return json_response_tuple(200, {"ok": True, "deleted": removed, "id": app_id})
+    raise CompanionNotFoundError("Not found", code="not_found")
+
+
 def dispatch_resource_route(
     store: CompanionStore,
     upper_method: str,
     path: str,
     headers: Sequence[tuple[str, str]],
     body: bytes,
+    *,
+    query: Mapping[str, Any] | None = None,
+    workspace_storage: Any = None,
 ) -> tuple[int, list[tuple[str, str]], bytes] | None:
     """Dispatch favorites, skills, quick-phrases, and media CRUD routes."""
     if path == "/api/v1/favorites":
         if upper_method == "GET":
-            return json_response_tuple(200, {"ok": True, "items": store.list_favorites()})
+            if workspace_storage is not None:
+                _, eff_cid = extract_request_conversation_id(query, headers)
+                items = store.list_favorites(conversation_id=eff_cid)
+            else:
+                items = store.list_favorites()
+            return json_response_tuple(200, {"ok": True, "items": items})
         if upper_method == "POST":
             data = parse_json_body(body)
             item = store.add_favorite(
@@ -311,7 +399,9 @@ def dispatch_resource_route(
     m_fav = _FAV_DEL_RE.fullmatch(path)
     if m_fav and upper_method == "DELETE":
         mid = unquote(m_fav.group(1))
-        return json_response_tuple(200, {"ok": True, "deleted": store.delete_favorite(mid), "messageId": mid})
+        _, eff_cid = extract_request_conversation_id(query, headers)
+        deleted = store.delete_favorite(mid, conversation_id=(eff_cid if workspace_storage is not None else None))
+        return json_response_tuple(200, {"ok": True, "deleted": deleted, "messageId": mid})
 
     if path == "/api/v1/modules/skills":
         if upper_method == "GET":
@@ -333,19 +423,28 @@ def dispatch_resource_route(
 
     if path == "/api/v1/modules/quick-phrases":
         if upper_method == "GET":
-            return json_response_tuple(200, {"ok": True, "items": store.list_quick_phrases()})
+            _, eff_cid = extract_request_conversation_id(query, headers)
+            items = store.list_quick_phrases(conversation_id=(eff_cid if workspace_storage is not None else None))
+            return json_response_tuple(200, {"ok": True, "items": items})
         if upper_method == "POST":
             data = parse_json_body(body)
-            item = store.upsert_quick_phrase(phrase_id=data.get("id"), text=str(data.get("text") or ""))
+            _, eff_cid = extract_request_conversation_id(query, headers, data)
+            item = store.upsert_quick_phrase(
+                phrase_id=data.get("id"),
+                text=str(data.get("text") or ""),
+                conversation_id=(eff_cid if workspace_storage is not None else None),
+            )
             return json_response_tuple(201, {"ok": True, "item": item})
     m_qp = _QP_DEL_RE.fullmatch(path)
     if m_qp and upper_method == "DELETE":
         pid = unquote(m_qp.group(1))
-        return json_response_tuple(200, {"ok": True, "deleted": store.delete_quick_phrase(pid), "id": pid})
+        _, eff_cid = extract_request_conversation_id(query, headers)
+        deleted = store.delete_quick_phrase(pid, conversation_id=(eff_cid if workspace_storage is not None else None))
+        return json_response_tuple(200, {"ok": True, "deleted": deleted, "id": pid})
 
     if upper_method == "POST" and path == "/api/v1/media":
-        return handle_media_upload(store, headers, body)
+        return handle_media_upload(store, headers, body, query=query, workspace_storage=workspace_storage)
     m_med = _MEDIA_GET_RE.fullmatch(path)
     if m_med and upper_method == "GET":
-        return handle_media_get(store, unquote(m_med.group(1)), headers)
+        return handle_media_get(store, unquote(m_med.group(1)), headers, query=query, workspace_storage=workspace_storage)
     return None

@@ -9,14 +9,13 @@ from pathlib import Path
 import re
 import sys
 from typing import Any, Mapping
+from urllib.parse import urlencode
 import uuid
 
 from ._asset_security import read_regular_bytes
 from ._cli_devices import (
-    CliArgumentConflictError,
-    ControlPlaneUnreachableError,
-    control_request,
-    emit_cli_error,
+    CliArgumentConflictError, ControlPlaneUnreachableError, control_request,
+    emit_cli_error, resolve_conversation_id_arg,
 )
 from ._cli_documents import (
     build_document_meta_from_dict,
@@ -108,9 +107,12 @@ def _read_regular_file(raw_path: str) -> tuple[Path, bytes, str]:
     return p, data, _guess_mime_type(p)
 
 
-def _lookup_miniapp_metadata(cfg_store: ConfigStore, app_id: str) -> dict[str, Any] | None:
+def _lookup_miniapp_metadata(
+    cfg_store: ConfigStore, app_id: str, *, conversation_id: str | None = None
+) -> dict[str, Any] | None:
     try:
-        st, data = control_request(cfg_store, "GET", "/local/v1/apps", timeout=5.0)
+        qs = f"?{urlencode({'conversationId': conversation_id})}" if conversation_id else ""
+        st, data = control_request(cfg_store, "GET", f"/local/v1/apps{qs}", timeout=5.0)
         if st == 200 and data.get("ok"):
             for item in data.get("items") or []:
                 if isinstance(item, Mapping) and str(item.get("id") or "") == app_id:
@@ -160,6 +162,7 @@ def _append_audio_attachment(
     blocks: list[dict[str, Any]],
     pending_uploads: list[dict[str, Any]],
     dry_run: bool,
+    conversation_id: str | None = None,
 ) -> None:
     if mime not in AUDIO_BLOCK_MIME_ALLOWLIST:
         raise ValueError(f"Audio MIME {mime!r} not in allowlist")
@@ -168,7 +171,7 @@ def _append_audio_attachment(
         med_id = f"med_dryrun_{upload_idx:04d}"
         med_ref, url, size_b = f"media://{med_id}", f"/api/v1/media/{med_id}", len(raw)
     else:
-        up = upload_media_control(cfg_store, raw, mime)
+        up = upload_media_control(cfg_store, raw, mime, conversation_id=conversation_id)
         med_id, med_ref, url, size_b = up["mediaId"], up["mediaRef"], up["url"], int(up["sizeBytes"])
     title, subtitle, duration = _pick_audio_meta(
         audio_idx, audio_titles, audio_subtitles, audio_durations, p.stem
@@ -212,9 +215,10 @@ def _build_miniapp_card_block(
     cfg_store: ConfigStore,
     *,
     dry_run: bool,
+    conversation_id: str | None = None,
 ) -> dict[str, Any]:
     app_id = str(args.miniapp_card).strip()
-    meta = None if dry_run else _lookup_miniapp_metadata(cfg_store, app_id)
+    meta = None if dry_run else _lookup_miniapp_metadata(cfg_store, app_id, conversation_id=conversation_id)
     app_title = str((meta or {}).get("title") or "").strip()
     app_subtitle = str((meta or {}).get("subtitle") or "").strip()
 
@@ -254,6 +258,7 @@ def _append_document_blocks(
     allowed_root: Path | None,
     uploader: MediaUploaderFn | None,
     dry_run: bool,
+    conversation_id: str | None = None,
 ) -> None:
     doc_files = list(getattr(args, "document", None) or [])
     doc_card_ids = list(getattr(args, "document_card", None) or [])
@@ -307,7 +312,7 @@ def _append_document_blocks(
             for key, val in (("subtitle", subtitle), ("version", version), ("badge", badge)):
                 if val:
                     req_payload[key] = val
-            pub = publish_document_control(cfg_store, req_payload)
+            pub = publish_document_control(cfg_store, req_payload, conversation_id=conversation_id)
             blocks.append(pub["cardBlock"])
 
     for raw_doc_id in doc_card_ids:
@@ -324,7 +329,7 @@ def _append_document_blocks(
             )
             blocks.append({"type": "document_card", "status": "ready", "payload": meta.to_card_payload()})
         else:
-            fetched = fetch_document_control(cfg_store, doc_id)
+            fetched = fetch_document_control(cfg_store, doc_id, conversation_id=conversation_id)
             base_meta = build_document_meta_from_dict(fetched.get("document") or {})
             eff_meta = DocumentMeta(
                 doc_id=base_meta.doc_id or doc_id,
@@ -432,6 +437,8 @@ def cmd_send(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
     upload_idx = 0
     audio_idx = 0
 
+    eff_conv = resolve_conversation_id_arg(getattr(args, "conversation", None))
+    conv_opt = eff_conv if eff_conv != "dm:default" else None
     try:
         _validate_send_conflicts(args)
 
@@ -439,7 +446,9 @@ def cmd_send(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
         if request_id and _REQUEST_ID_RE.fullmatch(request_id) is None:
             raise ValueError("Invalid --request-id format")
         allowed_root = resolve_optional_dir(getattr(args, "asset_root", ""), "--asset-root")
-        uploader: MediaUploaderFn | None = None if dry_run else (lambda b, m: upload_media_control(cfg_store, b, m))
+        uploader: MediaUploaderFn | None = (
+            None if dry_run else (lambda b, m: upload_media_control(cfg_store, b, m, conversation_id=conv_opt))
+        )
 
         audio_titles = _as_str_list(getattr(args, "audio_title", None))
         audio_subtitles = _as_str_list(getattr(args, "audio_subtitle", None))
@@ -456,11 +465,7 @@ def cmd_send(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
         if raw_text:
             clean_text = normalize_escaped_newlines_outside_code_fences(raw_text)
             ing = ingest_markdown_assets(
-                clean_text,
-                base_dir=Path.cwd(),
-                allowed_root=allowed_root,
-                uploader=uploader,
-                dry_run=dry_run,
+                clean_text, base_dir=Path.cwd(), allowed_root=allowed_root, uploader=uploader, dry_run=dry_run
             )
             embedded_assets.extend(ing.to_dicts())
             blocks.append({"type": "markdown_text", "payload": {"text": ing.markdown, "format": "markdown"}})
@@ -472,6 +477,7 @@ def cmd_send(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
                     p=p, raw=raw, mime=mime, upload_idx=upload_idx, audio_idx=audio_idx,
                     audio_titles=audio_titles, audio_subtitles=audio_subtitles, audio_durations=audio_durations,
                     cfg_store=cfg_store, blocks=blocks, pending_uploads=pending_uploads, dry_run=dry_run,
+                    conversation_id=conv_opt,
                 )
                 audio_idx += 1
             else:
@@ -481,14 +487,9 @@ def cmd_send(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
                     med_id = f"med_dryrun_{upload_idx:04d}"
                     med_ref, url, out_mime = f"media://{med_id}", f"/api/v1/media/{med_id}", mime
                 else:
-                    up = upload_media_control(cfg_store, raw, mime)
+                    up = upload_media_control(cfg_store, raw, mime, conversation_id=conv_opt)
                     med_ref, url, out_mime = up["mediaRef"], up["url"], up["mimeType"]
-                blocks.append(
-                    {
-                        "type": "media",
-                        "payload": {"mediaKind": kind, "mediaRef": med_ref, "url": url, "mimeType": out_mime},
-                    }
-                )
+                blocks.append({"type": "media", "payload": {"mediaKind": kind, "mediaRef": med_ref, "url": url, "mimeType": out_mime}})
 
         for p, raw, mime in audio_entries:
             upload_idx += 1
@@ -496,6 +497,7 @@ def cmd_send(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
                 p=p, raw=raw, mime=mime, upload_idx=upload_idx, audio_idx=audio_idx,
                 audio_titles=audio_titles, audio_subtitles=audio_subtitles, audio_durations=audio_durations,
                 cfg_store=cfg_store, blocks=blocks, pending_uploads=pending_uploads, dry_run=dry_run,
+                conversation_id=conv_opt,
             )
             audio_idx += 1
 
@@ -512,7 +514,7 @@ def cmd_send(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
             blocks.append(chart_blk if isinstance(chart_blk, Mapping) and "type" in chart_blk else {"type": "chart", "payload": chart_blk})
 
         if args.miniapp_card:
-            blocks.append(_build_miniapp_card_block(args, cfg_store, dry_run=dry_run))
+            blocks.append(_build_miniapp_card_block(args, cfg_store, dry_run=dry_run, conversation_id=conv_opt))
         for raw_card in _as_str_list(getattr(args, "miniapp_card_json", None)):
             card_obj = load_json_or_file(raw_card)
             if isinstance(card_obj, Mapping) and "type" in card_obj:
@@ -524,7 +526,7 @@ def cmd_send(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
 
         _append_document_blocks(
             args, cfg_store, blocks, pending_uploads, embedded_assets,
-            allowed_root=allowed_root, uploader=uploader, dry_run=dry_run,
+            allowed_root=allowed_root, uploader=uploader, dry_run=dry_run, conversation_id=conv_opt,
         )
 
         if not blocks:
@@ -542,11 +544,9 @@ def cmd_send(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
     except Exception as exc:
         return emit_cli_error("send_failed", str(exc), exit_code=1)
 
-    body: dict[str, Any] = {
-        "blocks": normalized_blocks,
-        "senderRole": args.sender_role,
-        "noVoice": bool(args.no_voice),
-    }
+    body: dict[str, Any] = {"blocks": normalized_blocks, "senderRole": args.sender_role, "noVoice": bool(args.no_voice)}
+    if eff_conv != "dm:default":
+        body["conversationId"] = eff_conv
     if request_id:
         body["clientMsgId"] = request_id
     if args.invocation_id:

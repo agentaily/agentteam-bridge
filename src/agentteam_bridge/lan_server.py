@@ -22,60 +22,41 @@ from agentteam_proxy import (
     StaticAppServer,
 )
 
+from ._conversations_routes import (
+    build_conversations_list_payload, check_dm_conversation_access, rename_conversation,
+    resolve_redeem_binding, unbind_conversation,
+)
+from ._documents_routes import dispatch_documents_lan_route
 from ._http_common import (
-    CompanionThreadingHTTPServer,
-    compute_ws_accept_key,
-    encode_ws_frame,
-    encode_ws_text_json,
-    error_response_tuple,
-    json_response_tuple,
-    parse_json_body,
-    read_bounded_body,
-    read_ws_frame_sync,
+    CompanionThreadingHTTPServer, compute_ws_accept_key, encode_ws_frame, encode_ws_text_json,
+    error_response_tuple, json_response_tuple, parse_json_body, read_bounded_body, read_ws_frame_sync,
 )
 from ._lan_devices import WsClientRegistry, handle_device_self_revoke, reset_adapter_session
 from ._lan_media import (
-    dispatch_resource_route,
-    extract_quoted_ref,
-    extract_text_from_blocks,
-    handle_list_apps,
-    handle_miniapp_http_virtual,
-    resolve_inbound_media_paths,
-    resolve_miniapp_request,
+    dispatch_resource_route, extract_quoted_ref, extract_request_conversation_id, extract_text_from_blocks,
+    handle_list_apps, handle_miniapp_http_virtual, resolve_inbound_media_paths, resolve_miniapp_request,
 )
+from ._store_bindings import DEFAULT_CONVERSATION_ID, serialize_binding_public
 from ._turn_delivery import TurnDeliveryBridge
-from .documents_store import DocumentStore, handle_documents_lan_route
+from .documents_store import DocumentStore, validate_doc_id
 from .events_ingest import MAX_EVENT_BODY_BYTES, SlidingWindowRateLimiter, handle_lan_event_ingest
 from .session_coordinator import SingleSessionCoordinator
 from .config import (
-    CompanionAuthError,
-    CompanionConflictError,
-    CompanionError,
-    CompanionForbiddenError,
-    CompanionNotFoundError,
-    CompanionValidationError,
-    ConfigStore,
-    check_duplicate_sensitive_headers,
-    get_single_header,
-    mint_lan_token,
-    verify_lan_token,
+    CompanionAuthError, CompanionConflictError, CompanionError, CompanionForbiddenError,
+    CompanionNotFoundError, CompanionValidationError, ConfigStore, check_duplicate_sensitive_headers,
+    get_single_header, mint_lan_token, verify_lan_token,
 )
 from .live_status import LiveStatusStore
 from .protocol_v1 import (
-    DEFAULT_SYNC_LIMIT,
-    MAX_JSON_BODY_BYTES,
-    PROTOCOL_VERSION_V2,
-    SCHEMA_VERSION,
-    ProtocolValidationError,
-    check_protocol_version_header,
-    compute_request_sha256,
-    validate_inbound_message_request,
-    validate_sync_hint,
+    DEFAULT_SYNC_LIMIT, MAX_JSON_BODY_BYTES, PROTOCOL_VERSION_V2, SCHEMA_VERSION,
+    ProtocolValidationError, check_protocol_version_header, compute_request_sha256,
+    validate_inbound_message_request, validate_sync_hint,
 )
 from .store import MAX_MEDIA_BYTES, CompanionStore, SingleflightGate
 from .telemetry import ZeroPIITelemetry
 
-_CONV_ROUTE_RE = re.compile(r"^/api/v1/conversations/([^/]+)/(sync|history|messages|reset)$")
+_CONV_ROUTE_RE = re.compile(r"^/api/v1/conversations/([^/]+)/(sync|history|messages|reset|unbind)$")
+_CONV_ITEM_RE = re.compile(r"^/api/v1/conversations/([^/]+)$")
 _CONV_MSG_MUT_RE = re.compile(r"^/api/v1/conversations/([^/]+)/messages/([^/]+)/(recall|form-submit)$")
 
 
@@ -98,6 +79,7 @@ class LanServer:
         reverse_proxy: ReverseProxyEngine | None = None,
         supervisor: ProcessSupervisor | None = None,
         coordinator: SingleSessionCoordinator | None = None,
+        workspace_storage: Any = None,
         telemetry: ZeroPIITelemetry | None = None,
         agent_display_name_override: str | None = None,
         adapter_override: str | None = None,
@@ -116,7 +98,8 @@ class LanServer:
         self.document_store = document_store
         self.reverse_proxy = reverse_proxy
         self.supervisor = supervisor
-        self.coordinator = coordinator or SingleSessionCoordinator(adapter, clock=clock)
+        self.workspace_storage = workspace_storage
+        self.coordinator = coordinator or SingleSessionCoordinator(adapter, telemetry=telemetry, clock=clock)
         self._event_rate_limiter = SlidingWindowRateLimiter()
         self.telemetry = telemetry
         self._sync_wait_sec = max(0.5, float(sync_wait_sec))
@@ -221,13 +204,16 @@ class LanServer:
     def _authenticate_bearer(self, headers: Any) -> tuple[str, dict[str, Any]]:
         return self.authenticate_bearer(headers)
 
-    def _check_conv_and_protocol(self, conv_id_raw: str, headers: Any) -> tuple[str, list[tuple[str, str]]]:
-        conv_id = unquote(conv_id_raw)
-        if conv_id != "dm:default":
-            raise CompanionForbiddenError(
-                "Only dm:default conversation is permitted on single-agent companion",
-                code="forbidden_conversation_prefix",
-            )
+    def _check_conv_and_protocol(
+        self, conv_id_raw: str, headers: Any, *, require_active: bool = True
+    ) -> tuple[str, list[tuple[str, str]]]:
+        conv_id = check_dm_conversation_access(
+            self.store,
+            unquote(conv_id_raw),
+            require_active=require_active,
+            adapter=self.adapter,
+            telemetry=self.telemetry,
+        )
         raw_ver = get_single_header(headers, "x-akong-protocol-version")
         try:
             resolved = check_protocol_version_header(raw_ver, track="v1", is_high_risk_write=False)
@@ -251,49 +237,59 @@ class LanServer:
         compute_node_pub_fp16(client_pub_raw)
 
         try:
-            self.pairing.redeem(pair_code)
+            ticket = self.pairing.redeem(pair_code)
+            cfg = self.config_store.load()
+            eff_name, eff_adapter = self._effective_display_name(cfg), self._effective_adapter(cfg)
+            conv_id = ticket.conversation_id
+            binding = resolve_redeem_binding(
+                self.store, conv_id, eff_name=eff_name, eff_adapter=eff_adapter,
+                adapter=self.adapter, telemetry=self.telemetry,
+            )
         except (CompanionError, E2EEError) as exc:
             self._emit_telemetry(
                 "at_pair_flow",
                 {"stage": "redeem_fail", "errorCode": exc.code, "elapsedMs": int((self._clock() - t0) * 1000)},
             )
             raise
-
-        cfg = self.config_store.load()
         lan_token = mint_lan_token(
-            secret_hex=cfg.lan_token_secret_hex,
-            node_id=cfg.node_id,
-            device_id=device_id,
-            clock=self._clock,
+            secret_hex=cfg.lan_token_secret_hex, node_id=cfg.node_id, device_id=device_id, clock=self._clock
         )
-        token_hash = hashlib.sha256(lan_token.encode("utf-8")).hexdigest()
         self.store.upsert_paired_device(
-            device_id=device_id,
-            device_name=device_name,
-            x25519_pubkey_b64=client_pub_b64,
-            token_hash=token_hash,
+            device_id=device_id, device_name=device_name, x25519_pubkey_b64=client_pub_b64,
+            token_hash=hashlib.sha256(lan_token.encode("utf-8")).hexdigest(),
         )
+        self._emit_telemetry("at_pair_flow", {"stage": "redeem_ok", "errorCode": "", "elapsedMs": int((self._clock() - t0) * 1000)})
         self._emit_telemetry(
-            "at_pair_flow",
-            {"stage": "redeem_ok", "errorCode": "", "elapsedMs": int((self._clock() - t0) * 1000)},
+            "at_conv_binding_lifecycle",
+            {
+                "action": "redeem",
+                "adapterKind": str(binding.get("adapter_kind") or eff_adapter),
+                "errorCode": "",
+                "activeBindingCount": self.store.count_active_bindings(),
+            },
         )
-        eff_name = self._effective_display_name(cfg)
+        host_label = socket.gethostname().split(".")[0] or "host"
+        conv_title = str(binding["title"])
         return json_response_tuple(
             200,
             {
                 "ok": True,
                 "schemaVersion": SCHEMA_VERSION,
                 "nodeId": cfg.node_id,
-                "agentDisplayName": eff_name,
+                "agentDisplayName": conv_title if conv_id != DEFAULT_CONVERSATION_ID else eff_name,
                 "nodeX25519PubB64": cfg.node_x25519_pub_b64,
                 "nodePubFp16": cfg.node_pub_fp16(),
                 "lanAccessToken": lan_token,
                 "bonjourName": eff_name,
+                "conversationId": conv_id,
+                "conversationTitle": conv_title,
+                "binding": serialize_binding_public(binding, host_label=host_label),
             },
         )
 
     def _handle_post_message(
         self,
+        conv_id: str,
         device_id: str,
         body: bytes,
         proto_headers: list[tuple[str, str]],
@@ -321,15 +317,21 @@ class LanServer:
                 "replyToMsgId": normalized.get("replyToMsgId"),
             }
         )
-        media_local_paths = resolve_inbound_media_paths(self.store, normalized["blocks"])
-        if self.coordinator.is_handed_off("dm:default"):
+        if self.workspace_storage is not None:
+            self.workspace_storage.resolve_for_conversation(conv_id, require_ready=True)
+        media_local_paths = resolve_inbound_media_paths(
+            self.store, normalized["blocks"], conversation_id=(conv_id if self.workspace_storage is not None else None)
+        )
+        if self.coordinator.is_handed_off(conv_id):
             raise CompanionConflictError("Session is handed off", code="session_handed_off")
         sender_id = f"user:{device_id}"
-        sf_key = ("local", "dm:default", sender_id, cmid)
+        sf_key = ("local", conv_id, sender_id, cmid)
+        binding = self.store.get_active_binding(conv_id)
+        cwd_override = (str(binding.get("local_cwd") or "").strip() or None) if binding else None
 
         def _leader() -> tuple[int, dict[str, Any], str]:
             res = self.store.append_message(
-                conversation_id="dm:default",
+                conversation_id=conv_id,
                 sender_id=sender_id,
                 sender_role="user",
                 client_msg_id=cmid,
@@ -345,11 +347,11 @@ class LanServer:
             assistant_pending = False
 
             if not res.deduplicated:
-                self.emit_sync_hint(latest_seq)
+                self.emit_sync_hint(latest_seq, conversation_id=conv_id)
                 inv_id = f"inv_{uuid.uuid4().hex[:12]}"
                 slot = self._register_settlement_slot(inv_id)
                 ctx = self._turn_bridge.register_turn(
-                    invocation_id=inv_id, conversation_id="dm:default", user_msg_id=msg_env["msgId"],
+                    invocation_id=inv_id, conversation_id=conv_id, user_msg_id=msg_env["msgId"],
                     user_client_msg_id=cmid, reset_generation=res.reset_generation, slot=slot,
                 )
                 attached_skill = next(
@@ -357,11 +359,12 @@ class LanServer:
                     None,
                 )
                 task = InboundTurnTask(
-                    invocation_id=inv_id, conversation_id="dm:default", user_msg_id=msg_env["msgId"],
+                    invocation_id=inv_id, conversation_id=conv_id, user_msg_id=msg_env["msgId"],
                     client_msg_id=cmid, text=extract_text_from_blocks(normalized["blocks"]),
                     media_local_paths=media_local_paths, attached_skill=attached_skill,
                     reset_generation=res.reset_generation, reply_to_msg_id=normalized.get("replyToMsgId"),
                     quoted_ref=extract_quoted_ref(normalized["blocks"]),
+                    cwd_override=cwd_override,
                 )
                 try:
                     ack = self.coordinator.submit_user_turn(task, sync_wait_sec=self._sync_wait_sec)
@@ -387,9 +390,9 @@ class LanServer:
             return 200, resp_body, req_hash
 
         def _on_timeout() -> tuple[int, dict[str, Any], str]:
-            existing = self.store.find_by_client_msg_id(conversation_id="dm:default", client_msg_id=cmid)
+            existing = self.store.find_by_client_msg_id(conversation_id=conv_id, client_msg_id=cmid)
             if existing is not None:
-                latest_seq, _, _ = self.store.get_watermark("dm:default")
+                latest_seq, _, _ = self.store.get_watermark(conv_id)
                 return (
                     202,
                     {
@@ -429,84 +432,66 @@ class LanServer:
         body: bytes,
         device_id: str,
     ) -> tuple[int, list[tuple[str, str]], bytes] | None:
+        if path == "/api/v1/conversations":
+            if upper_method != "GET":
+                raise CompanionError("Method not allowed", code="method_not_allowed", http_status=405)
+            cfg = self.config_store.load()
+            return json_response_tuple(200, build_conversations_list_payload(
+                self.store, self.live_status, self.coordinator, node_id=cfg.node_id,
+                default_adapter=self._effective_adapter(cfg), workspace_storage=self.workspace_storage,
+            ))
+
+        m_item = _CONV_ITEM_RE.fullmatch(path)
+        if m_item:
+            if upper_method != "PATCH":
+                raise CompanionError("Method not allowed", code="method_not_allowed", http_status=405)
+            conv_id, proto_hdrs = self._check_conv_and_protocol(m_item.group(1), headers)
+            res = rename_conversation(self.store, conv_id, parse_json_body(body).get("title"), adapter=self.adapter, lan_server=self, telemetry=self.telemetry)
+            return json_response_tuple(200, res, extra_headers=proto_hdrs)
+
         m_conv = _CONV_ROUTE_RE.fullmatch(path)
         if m_conv:
-            _, proto_hdrs = self._check_conv_and_protocol(m_conv.group(1), headers)
             action = m_conv.group(2)
+            conv_id, proto_hdrs = self._check_conv_and_protocol(m_conv.group(1), headers, require_active=(action != "unbind"))
             if upper_method == "GET" and action == "sync":
-                after_seq = int((query.get("afterSeq") or ["0"])[0])
-                limit = int((query.get("limit") or [str(DEFAULT_SYNC_LIMIT)])[0])
-                return json_response_tuple(
-                    200,
-                    self.store.sync_after_seq(conversation_id="dm:default", after_seq=after_seq, limit=limit),
-                    extra_headers=proto_hdrs,
-                )
+                after_seq, limit = int((query.get("afterSeq") or ["0"])[0]), int((query.get("limit") or [str(DEFAULT_SYNC_LIMIT)])[0])
+                return json_response_tuple(200, self.store.sync_after_seq(conversation_id=conv_id, after_seq=after_seq, limit=limit), extra_headers=proto_hdrs)
             if upper_method == "GET" and action == "history":
                 before_raw = (query.get("beforeSeq") or [None])[0]
-                before_seq = int(before_raw) if before_raw is not None else None
                 limit = int((query.get("limit") or [str(DEFAULT_SYNC_LIMIT)])[0])
-                return json_response_tuple(
-                    200,
-                    self.store.history_before_seq(conversation_id="dm:default", before_seq=before_seq, limit=limit),
-                    extra_headers=proto_hdrs,
-                )
+                return json_response_tuple(200, self.store.history_before_seq(conversation_id=conv_id, before_seq=(int(before_raw) if before_raw is not None else None), limit=limit), extra_headers=proto_hdrs)
             if upper_method == "POST" and action == "messages":
-                return self._handle_post_message(device_id, body, proto_hdrs)
+                return self._handle_post_message(conv_id, device_id, body, proto_hdrs)
             if upper_method == "POST" and action == "reset":
                 parse_json_body(body, allow_empty=True)
-                res = self.store.reset_conversation(conversation_id="dm:default")
-                reset_adapter_session(self.adapter, conversation_id="dm:default")
-                self.emit_sync_hint(0)
+                reset_adapter_session(self.adapter, conversation_id=conv_id)
+                res = self.store.reset_conversation(conversation_id=conv_id)
+                self.live_status.reset(conv_id)
+                self.emit_sync_hint(0, conversation_id=conv_id)
+                return json_response_tuple(200, res, extra_headers=proto_hdrs)
+            if upper_method == "POST" and action == "unbind":
+                parse_json_body(body, allow_empty=True)
+                res = unbind_conversation(
+                    self.store, self.live_status, self.coordinator, self.adapter, conv_id,
+                    lan_server=self, telemetry=self.telemetry, workspace_storage=self.workspace_storage,
+                )
                 return json_response_tuple(200, res, extra_headers=proto_hdrs)
             raise CompanionError("Method not allowed", code="method_not_allowed", http_status=405)
 
         m_mut = _CONV_MSG_MUT_RE.fullmatch(path)
         if m_mut:
-            _, proto_hdrs = self._check_conv_and_protocol(m_mut.group(1), headers)
-            msg_id = unquote(m_mut.group(2))
-            action = m_mut.group(3)
+            conv_id, proto_hdrs = self._check_conv_and_protocol(m_mut.group(1), headers)
+            msg_id, action = unquote(m_mut.group(2)), m_mut.group(3)
             if upper_method != "POST":
                 raise CompanionError("Method not allowed", code="method_not_allowed", http_status=405)
             data = parse_json_body(body)
             if action == "recall":
-                env, latest_seq = self.store.recall_message(
-                    conversation_id="dm:default",
-                    msg_id=msg_id,
-                    reason=str(data.get("reason") or ""),
-                    expected_revision=data.get("expectedRevision"),
-                )
-                self.emit_sync_hint(latest_seq)
-                return json_response_tuple(
-                    200,
-                    {
-                        "ok": True,
-                        "schemaVersion": SCHEMA_VERSION,
-                        "message": env,
-                        "latestSeq": latest_seq,
-                        "syncCursor": str(latest_seq),
-                    },
-                    extra_headers=proto_hdrs,
-                )
-            env, latest_seq = self.store.submit_form(
-                conversation_id="dm:default",
-                msg_id=msg_id,
-                card_id=str(data.get("cardId") or ""),
-                answers=data.get("answers") or [],
-                extra_text=str(data.get("extraText") or ""),
-            )
-            self.emit_sync_hint(latest_seq)
-            return json_response_tuple(
-                200,
-                {
-                    "ok": True,
-                    "schemaVersion": SCHEMA_VERSION,
-                    "message": env,
-                    "revision": env["revision"],
-                    "latestSeq": latest_seq,
-                    "syncCursor": str(latest_seq),
-                },
-                extra_headers=proto_hdrs,
-            )
+                env, latest_seq = self.store.recall_message(conversation_id=conv_id, msg_id=msg_id, reason=str(data.get("reason") or ""), expected_revision=data.get("expectedRevision"))
+                self.emit_sync_hint(latest_seq, conversation_id=conv_id)
+                return json_response_tuple(200, {"ok": True, "schemaVersion": SCHEMA_VERSION, "message": env, "latestSeq": latest_seq, "syncCursor": str(latest_seq)}, extra_headers=proto_hdrs)
+            env, latest_seq = self.store.submit_form(conversation_id=conv_id, msg_id=msg_id, card_id=str(data.get("cardId") or ""), answers=data.get("answers") or [], extra_text=str(data.get("extraText") or ""))
+            self.emit_sync_hint(latest_seq, conversation_id=conv_id)
+            return json_response_tuple(200, {"ok": True, "schemaVersion": SCHEMA_VERSION, "message": env, "revision": env["revision"], "latestSeq": latest_seq, "syncCursor": str(latest_seq)}, extra_headers=proto_hdrs)
         return None
 
     def dispatch_virtual_request(
@@ -548,46 +533,70 @@ class LanServer:
             if upper == "GET" and path == "/api/v1/health":
                 self.store.health_check()
                 cfg = self.config_store.load()
+                ws_hlth = (
+                    self.workspace_storage.health_summary()
+                    if self.workspace_storage is not None
+                    else {"indexStatus": "ready", "boundWorkspacesCount": 0, "degradedWorkspacesCount": 0}
+                )
                 return json_response_tuple(
                     200,
                     {
-                        "ok": True,
-                        "schemaVersion": SCHEMA_VERSION,
-                        "protocolVersion": PROTOCOL_VERSION_V2,
-                        "nodeId": cfg.node_id,
-                        "agentDisplayName": self._effective_display_name(cfg),
-                        "adapter": self._effective_adapter(cfg),
-                        "relayConnected": bool(self._relay_connected),
+                        "ok": True, "schemaVersion": SCHEMA_VERSION, "protocolVersion": PROTOCOL_VERSION_V2,
+                        "nodeId": cfg.node_id, "agentDisplayName": self._effective_display_name(cfg),
+                        "adapter": self._effective_adapter(cfg), "relayConnected": bool(self._relay_connected),
+                        "activeConversationsCount": self.store.count_active_bindings(),
+                        **ws_hlth,
                     },
                 )
             if upper == "GET" and path == "/api/v1/live-status":
-                return json_response_tuple(200, self.live_status.get_status())
+                raw_cid = (query.get("conversationId") or [None])[0]
+                cid = (
+                    check_dm_conversation_access(self.store, raw_cid, require_active=False, adapter=self.adapter, telemetry=self.telemetry)
+                    if raw_cid else DEFAULT_CONVERSATION_ID
+                )
+                return json_response_tuple(200, self.live_status.get_status(conversation_id=cid))
             if upper == "GET" and path == "/api/v1/subagents":
-                return json_response_tuple(200, self.live_status.list_subagents())
+                raw_cid = (query.get("conversationId") or [None])[0]
+                cid = (
+                    check_dm_conversation_access(self.store, raw_cid, require_active=False, adapter=self.adapter, telemetry=self.telemetry)
+                    if raw_cid else DEFAULT_CONVERSATION_ID
+                )
+                return json_response_tuple(200, self.live_status.list_subagents(conversation_id=cid))
             if upper == "POST" and path == "/api/v1/tts":
                 raise CompanionError("TTS is not enabled in M1", code="tts_not_enabled_in_m1", http_status=501)
             if upper == "GET" and path == "/api/v1/apps":
+                if self.workspace_storage is not None:
+                    _, eff_cid = extract_request_conversation_id(query, headers)
+                    return handle_list_apps(
+                        self.workspace_storage.get_miniapp_registry(eff_cid),
+                        self.workspace_storage.get_miniapp_supervisor(eff_cid),
+                    )
                 return handle_list_apps(self.miniapp_registry, self.supervisor)
             if path == "/api/v1/documents" or path.startswith("/api/v1/documents/"):
-                doc_resp = handle_documents_lan_route(self.document_store, upper, path, query, headers)
+                doc_resp = dispatch_documents_lan_route(
+                    self.document_store, upper, path, query, headers,
+                    validate_doc_id_fn=validate_doc_id, workspace_storage=self.workspace_storage,
+                )
                 if doc_resp is not None:
                     return doc_resp
             if path.startswith("/apps/"):
+                eff_reg, eff_px = self.miniapp_registry, self.reverse_proxy
+                if self.workspace_storage is not None:
+                    _, eff_cid = extract_request_conversation_id(query, headers)
+                    eff_reg = self.workspace_storage.get_miniapp_registry(eff_cid)
+                    eff_px = self.workspace_storage.get_miniapp_proxy(eff_cid)
                 return handle_miniapp_http_virtual(
-                    miniapp_registry=self.miniapp_registry,
-                    static_server=self.static_server,
-                    reverse_proxy=self.reverse_proxy,
-                    method=upper,
-                    path_and_query=path_and_query,
-                    headers=headers,
-                    body=body,
+                    miniapp_registry=eff_reg, static_server=self.static_server, reverse_proxy=eff_px,
+                    method=upper, path_and_query=path_and_query, headers=headers, body=body,
                 )
 
             conv_resp = self._dispatch_conversation_route(upper, path, query, headers, body, device_id)
             if conv_resp is not None:
                 return conv_resp
 
-            res_resp = dispatch_resource_route(self.store, upper, path, headers, body)
+            res_resp = dispatch_resource_route(
+                self.store, upper, path, headers, body, query=query, workspace_storage=self.workspace_storage
+            )
             if res_resp is not None:
                 return res_resp
 
@@ -669,26 +678,27 @@ class LanServer:
                 try:
                     check_duplicate_sensitive_headers(self.headers)
                     owner._authenticate_bearer(self.headers)
-                    spec, _, stripped_pq = resolve_miniapp_request(owner.miniapp_registry, self.path)
-                    if spec.mode != "proxy" or owner.reverse_proxy is None:
+                    eff_reg, eff_px = owner.miniapp_registry, owner.reverse_proxy
+                    if owner.workspace_storage is not None:
+                        q_map = parse_qs(split.query, keep_blank_values=False)
+                        _, eff_cid = extract_request_conversation_id(q_map, hdr_pairs)
+                        eff_reg = owner.workspace_storage.get_miniapp_registry(eff_cid)
+                        eff_px = owner.workspace_storage.get_miniapp_proxy(eff_cid)
+                    spec, _, stripped_pq = resolve_miniapp_request(eff_reg, self.path)
+                    if spec.mode != "proxy" or eff_px is None:
                         return False
                     upgrade = (get_single_header(self.headers, "upgrade") or "").strip().lower()
                     if upgrade == "websocket":
-                        owner.reverse_proxy.tunnel_websocket(
-                            spec,
-                            stripped_path_and_query=stripped_pq,
-                            client_headers=hdr_pairs,
-                            client_sock=self.connection,
+                        eff_px.tunnel_websocket(
+                            spec, stripped_path_and_query=stripped_pq,
+                            client_headers=hdr_pairs, client_sock=self.connection,
                         )
                         self.close_connection = True
                         return True
                     body = read_bounded_body(self.rfile, self.headers, max_bytes=MAX_MEDIA_BYTES)
-                    proxied = owner.reverse_proxy.forward_http(
-                        spec,
-                        method=self.command,
-                        stripped_path_and_query=stripped_pq,
-                        headers=hdr_pairs,
-                        body=body,
+                    proxied = eff_px.forward_http(
+                        spec, method=self.command, stripped_path_and_query=stripped_pq,
+                        headers=hdr_pairs, body=body,
                     )
                 except Exception as exc:
                     st, hdrs, raw = error_response_tuple(exc)

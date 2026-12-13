@@ -1,6 +1,7 @@
 """SQLite WAL local store and Singleflight gate for AgentTeam Companion (TD-075 v1)."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
 import os
@@ -11,41 +12,30 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import uuid
 
+from ._canonical_ledger import (
+    build_conversation_reset_record,
+    build_delivery_state_record,
+    build_form_submit_record,
+    build_message_append_record,
+    build_recall_record,
+)
+from ._store_bindings import _CompanionBindingsMixin
 from ._store_resources import _CompanionResourcesMixin
 from ._store_schema import (
-    INIT_SCHEMA_SQL,
-    MAX_MEDIA_BYTES,
-    AppendResult,
-    MediaRecord,
-    SingleflightGate,
-    row_to_envelope,
+    INIT_SCHEMA_SQL, MAX_MEDIA_BYTES, AppendResult, MediaRecord, SingleflightGate, row_to_envelope,
 )
 from .config import (
-    CompanionConflictError,
-    CompanionError,
-    CompanionNotFoundError,
-    CompanionUnavailableError,
-    CompanionValidationError,
-    ensure_dir_0700,
+    CompanionConflictError, CompanionError, CompanionNotFoundError,
+    CompanionUnavailableError, CompanionValidationError, ensure_dir_0700,
 )
 from .protocol_v1 import (
-    DEFAULT_SYNC_LIMIT,
-    MAX_SYNC_LIMIT,
-    MAX_SYNC_PAGE_BYTES,
-    SCHEMA_VERSION,
-    ProtocolValidationError,
-    build_history_response,
-    build_recalled_placeholder_block,
-    build_sync_response,
-    effective_seq_of,
-    next_monotonic_epoch_ms,
-    validate_and_normalize_envelope,
-    validate_conversation_id,
-    validate_form_answer,
+    DEFAULT_SYNC_LIMIT, MAX_SYNC_LIMIT, MAX_SYNC_PAGE_BYTES, SCHEMA_VERSION, ProtocolValidationError,
+    build_history_response, build_recalled_placeholder_block, build_sync_response, effective_seq_of,
+    next_monotonic_epoch_ms, validate_and_normalize_envelope, validate_conversation_id, validate_form_answer,
 )
 
 
-class CompanionStore(_CompanionResourcesMixin):
+class CompanionStore(_CompanionBindingsMixin, _CompanionResourcesMixin):
     """Local SQLite WAL ledger for TD-075 messages, devices, favorites, skills, and media."""
 
     def __init__(
@@ -61,6 +51,11 @@ class CompanionStore(_CompanionResourcesMixin):
         )
         self._clock = clock
         self._lock = threading.RLock()
+        self._workspace_storage: Any = None
+        self._last_device_flush_ms: int = 0
+        self._open_connection()
+
+    def _open_connection(self) -> None:
         ensure_dir_0700(self.db_path.parent)
         self._conn = sqlite3.connect(
             str(self.db_path),
@@ -72,6 +67,20 @@ class CompanionStore(_CompanionResourcesMixin):
         if os.name == "posix" and self.db_path.exists():
             os.chmod(self.db_path, 0o600)
 
+    def attach_workspace_storage(self, ws_mgr: Any) -> None:
+        self._workspace_storage = ws_mgr
+
+    def reopen_db(self) -> None:
+        with self._lock:
+            self._open_connection()
+
+    def _prepare_ledger_write(self, conversation_id: str) -> tuple[str, Any, Any]:
+        ws_mgr = self._workspace_storage
+        if ws_mgr is None:
+            return "ws_fallback", nullcontext(), None
+        ws = ws_mgr.resolve_for_conversation(conversation_id, require_ready=True)
+        return ws.workspace_key, ws_mgr.workspace_ledger_lock(ws), ws
+
     def _configure_and_migrate(self) -> None:
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -81,11 +90,15 @@ class CompanionStore(_CompanionResourcesMixin):
             self._conn.execute("PRAGMA cache_size=-4000")
             self._conn.execute("PRAGMA temp_store=MEMORY")
             self._conn.executescript(INIT_SCHEMA_SQL)
+            self._conn.execute("INSERT OR IGNORE INTO index_meta (key, value) VALUES ('index_schema_version', '2')")
+            self._conn.execute("INSERT OR IGNORE INTO index_meta (key, value) VALUES ('rebuild_status', 'ready')")
 
     def _now_ms(self) -> int:
         return max(1, int(self._clock() * 1000))
 
-    def _ensure_conversation_locked(self, conversation_id: str) -> tuple[int, int, int]:
+    def _ensure_conversation_locked(
+        self, conversation_id: str, *, workspace_key: str = "ws_fallback"
+    ) -> tuple[int, int, int]:
         row = self._conn.execute(
             "SELECT latest_seq, max_epoch_ms, reset_generation FROM conversations WHERE conversation_id = ?",
             (conversation_id,),
@@ -94,12 +107,9 @@ class CompanionStore(_CompanionResourcesMixin):
             return int(row["latest_seq"]), int(row["max_epoch_ms"]), int(row["reset_generation"])
         now_ms = self._now_ms()
         self._conn.execute(
-            """
-            INSERT OR IGNORE INTO conversations
-                (conversation_id, latest_seq, max_epoch_ms, reset_generation, updated_at_ms)
-            VALUES (?, 0, 0, 0, ?)
-            """,
-            (conversation_id, now_ms),
+            "INSERT OR IGNORE INTO conversations (conversation_id, workspace_key, latest_seq, max_epoch_ms,"
+            " reset_generation, updated_at_ms) VALUES (?, ?, 0, 0, 0, ?)",
+            (conversation_id, workspace_key, now_ms),
         )
         return 0, 0, 0
 
@@ -142,124 +152,97 @@ class CompanionStore(_CompanionResourcesMixin):
         msg_id: str | None = None,
     ) -> AppendResult:
         validate_conversation_id(conversation_id)
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                latest_seq, max_epoch_ms, reset_gen = self._ensure_conversation_locked(conversation_id)
-                if expected_reset_generation is not None and int(expected_reset_generation) != reset_gen:
-                    self._conn.execute("ROLLBACK")
-                    raise CompanionConflictError("Conversation was reset", code="conversation_reset_stale")
-
-                existing_row = self._conn.execute(
-                    "SELECT * FROM messages WHERE conversation_id = ? AND client_msg_id = ?",
-                    (conversation_id, client_msg_id),
-                ).fetchone()
-                if existing_row is not None:
-                    existing_hash = str(existing_row["request_sha256"] or "")
-                    if request_sha256 and existing_hash and request_sha256 != existing_hash:
-                        self._conn.execute("ROLLBACK")
-                        raise CompanionConflictError(
-                            "clientMsgId conflict with different payload hash",
-                            code="client_msg_id_conflict",
-                        )
-                    existing_env = row_to_envelope(existing_row)
-                    reply_row = self._conn.execute(
-                        """
-                        SELECT * FROM messages
-                        WHERE conversation_id = ? AND reply_to_msg_id = ?
-                        ORDER BY seq DESC LIMIT 1
-                        """,
-                        (conversation_id, existing_env["msgId"]),
-                    ).fetchone()
-                    existing_reply = row_to_envelope(reply_row) if reply_row is not None else None
-                    self._conn.execute("COMMIT")
-                    return AppendResult(
-                        envelope=existing_env,
-                        deduplicated=True,
-                        reset_generation=reset_gen,
-                        latest_seq=latest_seq,
-                        existing_reply=existing_reply,
+        ws_key, ws_lock, ws = self._prepare_ledger_write(conversation_id)
+        with ws_lock:
+            with self._lock:
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    latest_seq, max_epoch_ms, reset_gen = self._ensure_conversation_locked(
+                        conversation_id, workspace_key=ws_key
                     )
+                    if expected_reset_generation is not None and int(expected_reset_generation) != reset_gen:
+                        self._conn.execute("ROLLBACK")
+                        raise CompanionConflictError("Conversation was reset", code="conversation_reset_stale")
 
-                new_seq = latest_seq + 1
-                epoch_ms = next_monotonic_epoch_ms(max_epoch_ms, self._now_ms())
-                assigned_msg_id = msg_id or f"msg_{uuid.uuid4().hex[:16]}"
-                raw_env: dict[str, Any] = {
-                    "schemaVersion": SCHEMA_VERSION,
-                    "msgId": assigned_msg_id,
-                    "clientMsgId": client_msg_id,
-                    "conversationId": conversation_id,
-                    "seq": new_seq,
-                    "epoch": epoch_ms,
-                    "senderId": sender_id,
-                    "senderRole": sender_role,
-                    "deliveryState": delivery_state,
-                    "blocks": list(blocks),
-                    "revision": 1,
-                }
-                if reply_to_msg_id:
-                    raw_env["replyToMsgId"] = reply_to_msg_id
-                if meta:
-                    raw_env["meta"] = dict(meta)
-                try:
-                    env = validate_and_normalize_envelope(raw_env)
-                except ProtocolValidationError as exc:
-                    self._conn.execute("ROLLBACK")
-                    raise CompanionValidationError(
-                        str(exc),
-                        code=exc.code,
-                        http_status=exc.http_status,
-                    ) from exc
+                    existing_row = self._conn.execute(
+                        "SELECT * FROM messages WHERE conversation_id = ? AND client_msg_id = ?",
+                        (conversation_id, client_msg_id),
+                    ).fetchone()
+                    if existing_row is not None:
+                        existing_hash = str(existing_row["request_sha256"] or "")
+                        if request_sha256 and existing_hash and request_sha256 != existing_hash:
+                            self._conn.execute("ROLLBACK")
+                            raise CompanionConflictError(
+                                "clientMsgId conflict with different payload hash",
+                                code="client_msg_id_conflict",
+                            )
+                        existing_env = row_to_envelope(existing_row)
+                        reply_row = self._conn.execute(
+                            "SELECT * FROM messages WHERE conversation_id = ? AND reply_to_msg_id = ? ORDER BY seq DESC LIMIT 1",
+                            (conversation_id, existing_env["msgId"]),
+                        ).fetchone()
+                        existing_reply = row_to_envelope(reply_row) if reply_row is not None else None
+                        self._conn.execute("COMMIT")
+                        return AppendResult(existing_env, True, reset_gen, latest_seq, existing_reply)
 
-                self._conn.execute(
-                    """
-                    INSERT INTO messages (
-                        msg_id, conversation_id, client_msg_id, seq, updated_seq,
-                        effective_seq, epoch_ms, revision, sender_id, sender_role,
-                        delivery_state, reply_to_msg_id, blocks_json, meta_json, request_sha256
-                    ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        env["msgId"],
-                        conversation_id,
-                        env["clientMsgId"],
-                        new_seq,
-                        new_seq,
-                        epoch_ms,
-                        env["revision"],
-                        env["senderId"],
-                        env["senderRole"],
-                        env["deliveryState"],
-                        env.get("replyToMsgId"),
-                        json.dumps(env["blocks"], ensure_ascii=False, separators=(",", ":")),
-                        json.dumps(env.get("meta") or {}, ensure_ascii=False, separators=(",", ":")),
-                        str(request_sha256 or ""),
-                    ),
-                )
-                self._conn.execute(
-                    """
-                    UPDATE conversations
-                    SET latest_seq = ?, max_epoch_ms = ?, updated_at_ms = ?
-                    WHERE conversation_id = ?
-                    """,
-                    (new_seq, epoch_ms, epoch_ms, conversation_id),
-                )
-                self._conn.execute("COMMIT")
-                return AppendResult(
-                    envelope=env,
-                    deduplicated=False,
-                    reset_generation=reset_gen,
-                    latest_seq=new_seq,
-                    existing_reply=None,
-                )
-            except CompanionError:
-                raise
-            except Exception:
-                try:
-                    self._conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                raise
+                    new_seq = latest_seq + 1
+                    epoch_ms = next_monotonic_epoch_ms(max_epoch_ms, self._now_ms())
+                    raw_env: dict[str, Any] = {
+                        "schemaVersion": SCHEMA_VERSION, "msgId": msg_id or f"msg_{uuid.uuid4().hex[:16]}",
+                        "clientMsgId": client_msg_id, "conversationId": conversation_id,
+                        "seq": new_seq, "epoch": epoch_ms, "senderId": sender_id,
+                        "senderRole": sender_role, "deliveryState": delivery_state,
+                        "blocks": list(blocks), "revision": 1,
+                    }
+                    if reply_to_msg_id:
+                        raw_env["replyToMsgId"] = reply_to_msg_id
+                    if meta:
+                        raw_env["meta"] = dict(meta)
+                    try:
+                        env = validate_and_normalize_envelope(raw_env)
+                    except ProtocolValidationError as exc:
+                        self._conn.execute("ROLLBACK")
+                        raise CompanionValidationError(str(exc), code=exc.code, http_status=exc.http_status) from exc
+
+                    if ws is not None:
+                        rec = build_message_append_record(
+                            ts_ms=epoch_ms, reset_generation=reset_gen,
+                            request_sha256=str(request_sha256 or ""), envelope=env,
+                        )
+                        self._workspace_storage.append_ledger_record(ws, conversation_id, rec)
+                    self._conn.execute(
+                        "INSERT INTO messages (msg_id, workspace_key, conversation_id, client_msg_id, seq, updated_seq,"
+                        " effective_seq, epoch_ms, revision, sender_id, sender_role, delivery_state, reply_to_msg_id,"
+                        " blocks_json, meta_json, request_sha256) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            env["msgId"], ws_key, conversation_id, env["clientMsgId"], new_seq, new_seq, epoch_ms,
+                            env["revision"], env["senderId"], env["senderRole"], env["deliveryState"],
+                            env.get("replyToMsgId"), json.dumps(env["blocks"], ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(env.get("meta") or {}, ensure_ascii=False, separators=(",", ":")), str(request_sha256 or ""),
+                        ),
+                    )
+                    self._conn.execute(
+                        "UPDATE conversations SET workspace_key = ?, latest_seq = ?, max_epoch_ms = ?, updated_at_ms = ? WHERE conversation_id = ?",
+                        (ws_key, new_seq, epoch_ms, epoch_ms, conversation_id),
+                    )
+                    self._conn.execute(
+                        "UPDATE session_bindings SET last_active_at_ms = ? WHERE conversation_id = ? AND status = 'active'",
+                        (epoch_ms, conversation_id),
+                    )
+                    self._conn.execute("COMMIT")
+                    return AppendResult(env, False, reset_gen, new_seq, None)
+                except CompanionError:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
+                except Exception:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
 
     def update_message_delivery_state(
         self,
@@ -270,68 +253,65 @@ class CompanionStore(_CompanionResourcesMixin):
         error_code: str = "",
     ) -> tuple[dict[str, Any], int]:
         validate_conversation_id(conversation_id)
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                latest_seq, max_epoch_ms, _ = self._ensure_conversation_locked(conversation_id)
-                row = self._conn.execute(
-                    "SELECT * FROM messages WHERE conversation_id = ? AND msg_id = ?",
-                    (conversation_id, msg_id),
-                ).fetchone()
-                if row is None:
-                    self._conn.execute("ROLLBACK")
-                    raise CompanionNotFoundError("Message not found", code="not_found")
-
-                new_seq = latest_seq + 1
-                new_rev = max(2, int(row["revision"]) + 1)
-                env = row_to_envelope(row)
-                env["deliveryState"] = str(delivery_state)
-                env["updatedSeq"] = new_seq
-                env["revision"] = new_rev
-                if error_code:
-                    meta = dict(env.get("meta") or {})
-                    meta["deliveryError"] = str(error_code)[:64]
-                    env["meta"] = meta
+        ws_key, ws_lock, ws = self._prepare_ledger_write(conversation_id)
+        with ws_lock:
+            with self._lock:
+                self._conn.execute("BEGIN IMMEDIATE")
                 try:
-                    env = validate_and_normalize_envelope(env)
-                except ProtocolValidationError as exc:
-                    self._conn.execute("ROLLBACK")
-                    raise CompanionValidationError(
-                        str(exc), code=exc.code, http_status=exc.http_status
-                    ) from exc
-
-                now_ms = next_monotonic_epoch_ms(max_epoch_ms, self._now_ms())
-                self._conn.execute(
-                    """
-                    UPDATE messages
-                    SET updated_seq = ?, effective_seq = ?, revision = ?,
-                        delivery_state = ?, meta_json = ?
-                    WHERE conversation_id = ? AND msg_id = ?
-                    """,
-                    (
-                        new_seq,
-                        effective_seq_of(env),
-                        new_rev,
-                        env["deliveryState"],
-                        json.dumps(env.get("meta") or {}, ensure_ascii=False, separators=(",", ":")),
-                        conversation_id,
-                        msg_id,
-                    ),
-                )
-                self._conn.execute(
-                    "UPDATE conversations SET latest_seq = ?, max_epoch_ms = ?, updated_at_ms = ? WHERE conversation_id = ?",
-                    (new_seq, now_ms, now_ms, conversation_id),
-                )
-                self._conn.execute("COMMIT")
-                return env, new_seq
-            except CompanionError:
-                raise
-            except Exception:
-                try:
-                    self._conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                raise
+                    latest_seq, max_epoch_ms, reset_gen = self._ensure_conversation_locked(
+                        conversation_id, workspace_key=ws_key
+                    )
+                    row = self._conn.execute(
+                        "SELECT * FROM messages WHERE conversation_id = ? AND msg_id = ?",
+                        (conversation_id, msg_id),
+                    ).fetchone()
+                    if row is None:
+                        self._conn.execute("ROLLBACK")
+                        raise CompanionNotFoundError("Message not found", code="not_found")
+                    new_seq = latest_seq + 1
+                    new_rev = max(2, int(row["revision"]) + 1)
+                    env = row_to_envelope(row)
+                    env["deliveryState"] = str(delivery_state)
+                    env["updatedSeq"] = new_seq
+                    env["revision"] = new_rev
+                    if error_code:
+                        meta = dict(env.get("meta") or {})
+                        meta["deliveryError"] = str(error_code)[:64]
+                        env["meta"] = meta
+                    try:
+                        env = validate_and_normalize_envelope(env)
+                    except ProtocolValidationError as exc:
+                        self._conn.execute("ROLLBACK")
+                        raise CompanionValidationError(str(exc), code=exc.code, http_status=exc.http_status) from exc
+                    now_ms = next_monotonic_epoch_ms(max_epoch_ms, self._now_ms())
+                    if ws is not None:
+                        rec = build_delivery_state_record(ts_ms=now_ms, reset_generation=reset_gen, env=env)
+                        self._workspace_storage.append_ledger_record(ws, conversation_id, rec)
+                    self._conn.execute(
+                        "UPDATE messages SET updated_seq = ?, effective_seq = ?, revision = ?, delivery_state = ?, meta_json = ?"
+                        " WHERE conversation_id = ? AND msg_id = ?",
+                        (new_seq, effective_seq_of(env), new_rev, env["deliveryState"],
+                         json.dumps(env.get("meta") or {}, ensure_ascii=False, separators=(",", ":")),
+                         conversation_id, msg_id),
+                    )
+                    self._conn.execute(
+                        "UPDATE conversations SET latest_seq = ?, max_epoch_ms = ?, updated_at_ms = ? WHERE conversation_id = ?",
+                        (new_seq, now_ms, now_ms, conversation_id),
+                    )
+                    self._conn.execute("COMMIT")
+                    return env, new_seq
+                except CompanionError:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
+                except Exception:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
 
     def find_by_client_msg_id(
         self,
@@ -459,72 +439,71 @@ class CompanionStore(_CompanionResourcesMixin):
         expected_revision: int | None = None,
     ) -> tuple[dict[str, Any], int]:
         validate_conversation_id(conversation_id)
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                latest_seq, max_epoch_ms, _ = self._ensure_conversation_locked(conversation_id)
-                row = self._conn.execute(
-                    "SELECT * FROM messages WHERE conversation_id = ? AND msg_id = ?",
-                    (conversation_id, msg_id),
-                ).fetchone()
-                if row is None:
-                    self._conn.execute("ROLLBACK")
-                    raise CompanionNotFoundError("Message not found", code="not_found")
-                cur_rev = int(row["revision"])
-                if expected_revision is not None and int(expected_revision) != cur_rev:
-                    self._conn.execute("ROLLBACK")
-                    raise CompanionConflictError("Revision mismatch", code="cas_conflict")
-
-                new_seq = latest_seq + 1
-                new_rev = max(2, cur_rev + 1)
-                env = row_to_envelope(row)
-                env["deliveryState"] = "recalled"
-                env["updatedSeq"] = new_seq
-                env["revision"] = new_rev
-                env["blocks"] = [build_recalled_placeholder_block(revision=new_rev)]
-                if reason:
-                    meta = dict(env.get("meta") or {})
-                    meta["recallReason"] = str(reason)[:200]
-                    env["meta"] = meta
+        ws_key, ws_lock, ws = self._prepare_ledger_write(conversation_id)
+        with ws_lock:
+            with self._lock:
+                self._conn.execute("BEGIN IMMEDIATE")
                 try:
-                    env = validate_and_normalize_envelope(env)
-                except ProtocolValidationError as exc:
-                    self._conn.execute("ROLLBACK")
-                    raise CompanionValidationError(str(exc), code=exc.code, http_status=exc.http_status) from exc
-
-                now_ms = next_monotonic_epoch_ms(max_epoch_ms, self._now_ms())
-                self._conn.execute(
-                    """
-                    UPDATE messages
-                    SET updated_seq = ?, effective_seq = ?, revision = ?,
-                        delivery_state = ?, blocks_json = ?, meta_json = ?
-                    WHERE conversation_id = ? AND msg_id = ?
-                    """,
-                    (
-                        new_seq,
-                        effective_seq_of(env),
-                        new_rev,
-                        env["deliveryState"],
-                        json.dumps(env["blocks"], ensure_ascii=False, separators=(",", ":")),
-                        json.dumps(env.get("meta") or {}, ensure_ascii=False, separators=(",", ":")),
-                        conversation_id,
-                        msg_id,
-                    ),
-                )
-                self._conn.execute(
-                    "UPDATE conversations SET latest_seq = ?, max_epoch_ms = ?, updated_at_ms = ? WHERE conversation_id = ?",
-                    (new_seq, now_ms, now_ms, conversation_id),
-                )
-                self._conn.execute("COMMIT")
-                return env, new_seq
-            except CompanionError:
-                raise
-            except Exception:
-                try:
-                    self._conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                raise
+                    latest_seq, max_epoch_ms, reset_gen = self._ensure_conversation_locked(
+                        conversation_id, workspace_key=ws_key
+                    )
+                    row = self._conn.execute(
+                        "SELECT * FROM messages WHERE conversation_id = ? AND msg_id = ?",
+                        (conversation_id, msg_id),
+                    ).fetchone()
+                    if row is None:
+                        self._conn.execute("ROLLBACK")
+                        raise CompanionNotFoundError("Message not found", code="not_found")
+                    cur_rev = int(row["revision"])
+                    if expected_revision is not None and int(expected_revision) != cur_rev:
+                        self._conn.execute("ROLLBACK")
+                        raise CompanionConflictError("Revision mismatch", code="cas_conflict")
+                    new_seq = latest_seq + 1
+                    new_rev = max(2, cur_rev + 1)
+                    env = row_to_envelope(row)
+                    env["deliveryState"] = "recalled"
+                    env["updatedSeq"] = new_seq
+                    env["revision"] = new_rev
+                    env["blocks"] = [build_recalled_placeholder_block(revision=new_rev)]
+                    if reason:
+                        meta = dict(env.get("meta") or {})
+                        meta["recallReason"] = str(reason)[:200]
+                        env["meta"] = meta
+                    try:
+                        env = validate_and_normalize_envelope(env)
+                    except ProtocolValidationError as exc:
+                        self._conn.execute("ROLLBACK")
+                        raise CompanionValidationError(str(exc), code=exc.code, http_status=exc.http_status) from exc
+                    now_ms = next_monotonic_epoch_ms(max_epoch_ms, self._now_ms())
+                    if ws is not None:
+                        rec = build_recall_record(ts_ms=now_ms, reset_generation=reset_gen, env=env)
+                        self._workspace_storage.append_ledger_record(ws, conversation_id, rec)
+                    self._conn.execute(
+                        "UPDATE messages SET updated_seq = ?, effective_seq = ?, revision = ?, delivery_state = ?,"
+                        " blocks_json = ?, meta_json = ? WHERE conversation_id = ? AND msg_id = ?",
+                        (new_seq, effective_seq_of(env), new_rev, env["deliveryState"],
+                         json.dumps(env["blocks"], ensure_ascii=False, separators=(",", ":")),
+                         json.dumps(env.get("meta") or {}, ensure_ascii=False, separators=(",", ":")),
+                         conversation_id, msg_id),
+                    )
+                    self._conn.execute(
+                        "UPDATE conversations SET latest_seq = ?, max_epoch_ms = ?, updated_at_ms = ? WHERE conversation_id = ?",
+                        (new_seq, now_ms, now_ms, conversation_id),
+                    )
+                    self._conn.execute("COMMIT")
+                    return env, new_seq
+                except CompanionError:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
+                except Exception:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
 
     def submit_form(
         self,
@@ -545,115 +524,119 @@ class CompanionStore(_CompanionResourcesMixin):
         except ProtocolValidationError as exc:
             raise CompanionValidationError(str(exc), code=exc.code, http_status=exc.http_status) from exc
 
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                latest_seq, max_epoch_ms, _ = self._ensure_conversation_locked(conversation_id)
-                row = self._conn.execute(
-                    "SELECT * FROM messages WHERE conversation_id = ? AND msg_id = ?",
-                    (conversation_id, msg_id),
-                ).fetchone()
-                if row is None:
-                    self._conn.execute("ROLLBACK")
-                    raise CompanionNotFoundError("Message not found", code="not_found")
-                if str(row["delivery_state"]) == "recalled":
-                    self._conn.execute("ROLLBACK")
-                    raise CompanionConflictError("Cannot submit form on recalled message", code="cas_conflict")
-
-                env = row_to_envelope(row)
-                matched = False
-                now_iso = datetime.fromtimestamp(self._clock(), tz=timezone.utc).isoformat()
-                for blk in env["blocks"]:
-                    if blk.get("type") == "form_card" and blk.get("payload", {}).get("cardId") == card_id:
-                        blk["status"] = "submitted"
-                        blk["revision"] = int(blk.get("revision", 1)) + 1
-                        blk["payload"]["answers"] = clean_answers
-                        blk["payload"]["answeredAt"] = now_iso
-                        matched = True
-                        break
-                if not matched:
-                    self._conn.execute("ROLLBACK")
-                    raise CompanionNotFoundError("Form card not found in message", code="not_found")
-
-                new_seq = latest_seq + 1
-                new_rev = max(2, int(row["revision"]) + 1)
-                env["updatedSeq"] = new_seq
-                env["revision"] = new_rev
-                if extra_text:
-                    meta = dict(env.get("meta") or {})
-                    meta["formExtraText"] = str(extra_text)[:2000]
-                    env["meta"] = meta
+        ws_key, ws_lock, ws = self._prepare_ledger_write(conversation_id)
+        with ws_lock:
+            with self._lock:
+                self._conn.execute("BEGIN IMMEDIATE")
                 try:
-                    env = validate_and_normalize_envelope(env)
-                except ProtocolValidationError as exc:
-                    self._conn.execute("ROLLBACK")
-                    raise CompanionValidationError(str(exc), code=exc.code, http_status=exc.http_status) from exc
-
-                now_ms = next_monotonic_epoch_ms(max_epoch_ms, self._now_ms())
-                self._conn.execute(
-                    """
-                    UPDATE messages
-                    SET updated_seq = ?, effective_seq = ?, revision = ?,
-                        blocks_json = ?, meta_json = ?
-                    WHERE conversation_id = ? AND msg_id = ?
-                    """,
-                    (
-                        new_seq,
-                        effective_seq_of(env),
-                        new_rev,
-                        json.dumps(env["blocks"], ensure_ascii=False, separators=(",", ":")),
-                        json.dumps(env.get("meta") or {}, ensure_ascii=False, separators=(",", ":")),
-                        conversation_id,
-                        msg_id,
-                    ),
-                )
-                self._conn.execute(
-                    "UPDATE conversations SET latest_seq = ?, max_epoch_ms = ?, updated_at_ms = ? WHERE conversation_id = ?",
-                    (new_seq, now_ms, now_ms, conversation_id),
-                )
-                self._conn.execute("COMMIT")
-                return env, new_seq
-            except CompanionError:
-                raise
-            except Exception:
-                try:
-                    self._conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                raise
+                    latest_seq, max_epoch_ms, reset_gen = self._ensure_conversation_locked(
+                        conversation_id, workspace_key=ws_key
+                    )
+                    row = self._conn.execute(
+                        "SELECT * FROM messages WHERE conversation_id = ? AND msg_id = ?",
+                        (conversation_id, msg_id),
+                    ).fetchone()
+                    if row is None:
+                        self._conn.execute("ROLLBACK")
+                        raise CompanionNotFoundError("Message not found", code="not_found")
+                    if str(row["delivery_state"]) == "recalled":
+                        self._conn.execute("ROLLBACK")
+                        raise CompanionConflictError("Cannot submit form on recalled message", code="cas_conflict")
+                    env = row_to_envelope(row)
+                    matched = False
+                    now_iso = datetime.fromtimestamp(self._clock(), tz=timezone.utc).isoformat()
+                    for blk in env["blocks"]:
+                        if blk.get("type") == "form_card" and blk.get("payload", {}).get("cardId") == card_id:
+                            blk["status"] = "submitted"
+                            blk["revision"] = int(blk.get("revision", 1)) + 1
+                            blk["payload"]["answers"] = clean_answers
+                            blk["payload"]["answeredAt"] = now_iso
+                            matched = True
+                            break
+                    if not matched:
+                        self._conn.execute("ROLLBACK")
+                        raise CompanionNotFoundError("Form card not found in message", code="not_found")
+                    new_seq = latest_seq + 1
+                    new_rev = max(2, int(row["revision"]) + 1)
+                    env["updatedSeq"] = new_seq
+                    env["revision"] = new_rev
+                    if extra_text:
+                        meta = dict(env.get("meta") or {})
+                        meta["formExtraText"] = str(extra_text)[:2000]
+                        env["meta"] = meta
+                    try:
+                        env = validate_and_normalize_envelope(env)
+                    except ProtocolValidationError as exc:
+                        self._conn.execute("ROLLBACK")
+                        raise CompanionValidationError(str(exc), code=exc.code, http_status=exc.http_status) from exc
+                    now_ms = next_monotonic_epoch_ms(max_epoch_ms, self._now_ms())
+                    if ws is not None:
+                        rec = build_form_submit_record(ts_ms=now_ms, reset_generation=reset_gen, env=env)
+                        self._workspace_storage.append_ledger_record(ws, conversation_id, rec)
+                    self._conn.execute(
+                        "UPDATE messages SET updated_seq = ?, effective_seq = ?, revision = ?, blocks_json = ?, meta_json = ?"
+                        " WHERE conversation_id = ? AND msg_id = ?",
+                        (new_seq, effective_seq_of(env), new_rev,
+                         json.dumps(env["blocks"], ensure_ascii=False, separators=(",", ":")),
+                         json.dumps(env.get("meta") or {}, ensure_ascii=False, separators=(",", ":")),
+                         conversation_id, msg_id),
+                    )
+                    self._conn.execute(
+                        "UPDATE conversations SET latest_seq = ?, max_epoch_ms = ?, updated_at_ms = ? WHERE conversation_id = ?",
+                        (new_seq, now_ms, now_ms, conversation_id),
+                    )
+                    self._conn.execute("COMMIT")
+                    return env, new_seq
+                except CompanionError:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
+                except Exception:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
 
     def reset_conversation(self, *, conversation_id: str = "dm:default") -> dict[str, Any]:
         validate_conversation_id(conversation_id)
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                _, max_epoch_ms, reset_gen = self._ensure_conversation_locked(conversation_id)
-                new_gen = reset_gen + 1
-                now_ms = next_monotonic_epoch_ms(max_epoch_ms, self._now_ms())
-                self._conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
-                self._conn.execute(
-                    """
-                    UPDATE conversations
-                    SET latest_seq = 0, max_epoch_ms = ?, reset_generation = ?, updated_at_ms = ?
-                    WHERE conversation_id = ?
-                    """,
-                    (now_ms, new_gen, now_ms, conversation_id),
-                )
-                self._conn.execute("COMMIT")
-                return {
-                    "ok": True,
-                    "schemaVersion": SCHEMA_VERSION,
-                    "conversationId": conversation_id,
-                    "latestSeq": 0,
-                    "resetGeneration": new_gen,
-                    "syncCursor": "0",
-                }
-            except Exception:
-                try:
-                    self._conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                raise
+        ws_key, ws_lock, ws = self._prepare_ledger_write(conversation_id)
+        with self._machine_bindings_lock():
+            with ws_lock:
+                with self._lock:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        _, max_epoch_ms, reset_gen = self._ensure_conversation_locked(
+                            conversation_id, workspace_key=ws_key
+                        )
+                        new_gen = reset_gen + 1
+                        now_ms = next_monotonic_epoch_ms(max_epoch_ms, self._now_ms())
+                        if ws is not None:
+                            rec = build_conversation_reset_record(ts_ms=now_ms, reset_generation=new_gen)
+                            self._workspace_storage.append_ledger_record(ws, conversation_id, rec)
+                        self._conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
+                        self._conn.execute(
+                            "UPDATE conversations SET latest_seq = 0, max_epoch_ms = ?, reset_generation = ?, updated_at_ms = ? WHERE conversation_id = ?",
+                            (now_ms, new_gen, now_ms, conversation_id),
+                        )
+                        self._conn.execute(
+                            "UPDATE session_bindings SET cli_session_id = '', updated_at_ms = ? WHERE conversation_id = ?",
+                            (now_ms, conversation_id),
+                        )
+                        self._flush_bindings_canonical_locked()
+                        self._conn.execute("COMMIT")
+                        return {
+                            "ok": True, "schemaVersion": SCHEMA_VERSION, "conversationId": conversation_id,
+                            "latestSeq": 0, "resetGeneration": new_gen, "syncCursor": "0",
+                        }
+                    except Exception:
+                        try:
+                            self._conn.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                        raise
 
     def try_register_ingested_event(
         self,

@@ -13,38 +13,34 @@ import uuid
 
 from agentteam_adapters.base import AgentAdapter
 from agentteam_adapters.session_store import validate_conversation_id
-from agentteam_e2ee.pairing import PairingManager
+from agentteam_e2ee.pairing import PairingManager, validate_pair_envelope_params
 from agentteam_proxy import MiniAppRegistry, ProcessSupervisor
 
 from . import __version__
+from ._conversations_routes import (
+    build_conversations_list_payload, check_dm_conversation_access, prepare_pair_binding,
+    rebind_conversation_session, unbind_conversation,
+)
+from ._documents_routes import dispatch_documents_local_route
 from ._http_common import (
-    CompanionThreadingHTTPServer,
-    detect_lan_ip,
-    error_response_tuple,
-    json_response_tuple,
-    parse_json_body,
-    read_bounded_body,
+    CompanionThreadingHTTPServer, detect_lan_ip, error_response_tuple,
+    json_response_tuple, parse_json_body, read_bounded_body,
 )
 from ._lan_devices import has_active_paired_devices, reset_adapter_session
-from ._lan_media import handle_media_upload
+from ._lan_media import handle_local_apps_route, handle_media_upload
 from ._markdown_assets import ingest_markdown_blocks, resolve_optional_dir
 from ._mcp_protocol import McpSessionStore, guard_mcp_http_request, handle_mcp_http
 from ._mcp_tools import BridgeMcpDispatcher, InProcessBridgeFacade
+from ._store_bindings import DEFAULT_CONVERSATION_ID, serialize_binding_public
 from .config import (
-    CompanionAuthError,
-    CompanionConflictError,
-    CompanionError,
-    CompanionForbiddenError,
-    CompanionNotFoundError,
-    CompanionUnavailableError,
-    CompanionValidationError,
-    ConfigStore,
-    check_duplicate_sensitive_headers,
-    get_single_header,
+    CompanionAuthError, CompanionConflictError, CompanionError, CompanionForbiddenError,
+    CompanionNotFoundError, CompanionUnavailableError, CompanionValidationError, ConfigStore,
+    check_duplicate_sensitive_headers, get_single_header,
 )
-from .lan_server import LanServer
-from .documents_store import MAX_DOCUMENT_LOCAL_BODY_BYTES, DocumentStore, handle_documents_local_route
+from .documents_store import MAX_DOCUMENT_LOCAL_BODY_BYTES, DocumentStore, validate_doc_id
 from .events_ingest import MAX_EVENT_BODY_BYTES, handle_local_event_ingest
+from .index_rebuilder import IndexRebuilder
+from .lan_server import LanServer
 from .live_status import LiveStatusStore
 from .protocol_v1 import MAX_JSON_BODY_BYTES, derive_reply_client_msg_id
 from .qr_ascii import render_ascii_qr
@@ -53,7 +49,7 @@ from .store import MAX_MEDIA_BYTES, CompanionStore
 from .telemetry import ZeroPIITelemetry
 
 _PROXY_FORBIDDEN_HEADERS: tuple[str, ...] = ("x-forwarded-for", "x-forwarded-host", "forwarded")
-_APP_DEL_RE = re.compile(r"^/local/v1/apps/([^/]+)$")
+_CONV_DEL_RE = re.compile(r"^/local/v1/conversations/([^/]+)$")
 _CLIENT_MSG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._-]{0,95}$")
 
 
@@ -75,6 +71,7 @@ class LocalControlServer:
         supervisor: ProcessSupervisor | None = None,
         document_store: DocumentStore | None = None,
         coordinator: SingleSessionCoordinator | None = None,
+        workspace_storage: Any = None,
         relay_runner: Any = None,
         telemetry: ZeroPIITelemetry | None = None,
         agent_display_name_override: str | None = None,
@@ -95,6 +92,7 @@ class LocalControlServer:
         self.miniapp_registry = miniapp_registry
         self.supervisor = supervisor
         self.document_store = document_store
+        self.workspace_storage = workspace_storage
         if coordinator is not None:
             self.coordinator = coordinator
             self._owns_coordinator = False
@@ -102,7 +100,7 @@ class LocalControlServer:
             self.coordinator = lan_server.coordinator
             self._owns_coordinator = False
         else:
-            self.coordinator = SingleSessionCoordinator(adapter, clock=clock)
+            self.coordinator = SingleSessionCoordinator(adapter, telemetry=telemetry, clock=clock)
             self._owns_coordinator = True
         self.relay_runner = relay_runner
         self.telemetry = telemetry
@@ -141,34 +139,35 @@ class LocalControlServer:
 
     def _handle_pair_create(self, body: bytes) -> tuple[int, list[tuple[str, str]], bytes]:
         data = parse_json_body(body, allow_empty=True)
-        ttl_raw = data.get("ttlSec")
-        ttl_sec = int(ttl_raw) if ttl_raw is not None else 180
-        lan_host = str(data.get("lanHost") or "").strip() or detect_lan_ip()
-        revoke_pending = data.get("revokePending") is True
-        revoked_pending_count = self.pairing.revoke_pending() if revoke_pending else 0
-        cfg = self.config_store.load()
-        lan_port = self.lan_server.bound_port if self.lan_server is not None else cfg.lan_port
+        ttl_sec = int(data["ttlSec"]) if data.get("ttlSec") is not None else 180
+        raw_lan_host = data.get("lanHost")
+        if raw_lan_host is not None and not isinstance(raw_lan_host, str):
+            raise CompanionValidationError("lanHost must be a string", code="invalid_request")
+        lan_host, cfg = (raw_lan_host or "").strip() or detect_lan_ip(), self.config_store.load()
+        lan_port = int(self.lan_server.bound_port if self.lan_server is not None else cfg.lan_port)
         node_pub_raw = base64.b64decode(cfg.node_x25519_pub_b64.encode("ascii"), validate=True)
         host_label = socket.gethostname().split(".")[0] or "host"
-        ticket, fp, pair_uri = self.pairing.build_pair_envelope(
-            host=lan_host,
-            port=int(lan_port),
-            node_pub_raw=node_pub_raw,
-            host_label=host_label,
-            ttl_sec=ttl_sec,
+        validate_pair_envelope_params(host=lan_host, port=lan_port, node_pub_raw=node_pub_raw, host_label=host_label)
+        binding = prepare_pair_binding(
+            self.store, self.adapter, data,
+            eff_display_name=self._effective_display_name(cfg), eff_adapter=self._effective_adapter(cfg),
+            telemetry=self.telemetry, workspace_storage=self.workspace_storage,
         )
-        ascii_qr = render_ascii_qr(pair_uri)
+        conv_id = str(binding["conversation_id"])
+        revoked_pending_count = self.pairing.revoke_pending() if data.get("revokePending") is True else 0
+        uri_label = str(binding["title"]) if conv_id != DEFAULT_CONVERSATION_ID else host_label
+        ticket, fp, pair_uri = self.pairing.build_pair_envelope(
+            host=lan_host, port=lan_port, node_pub_raw=node_pub_raw,
+            host_label=uri_label, ttl_sec=ttl_sec, conversation_id=conv_id,
+        )
         return json_response_tuple(
             201,
             {
-                "ok": True,
-                "pairCode": ticket.pair_code,
-                "shortCode": ticket.short_code,
-                "pairUri": pair_uri,
-                "fp": fp,
-                "expiresAtMs": ticket.expires_at_ms,
-                "asciiQr": ascii_qr,
-                "revokedPendingCount": revoked_pending_count,
+                "ok": True, "pairCode": ticket.pair_code, "shortCode": ticket.short_code,
+                "pairUri": pair_uri, "fp": fp, "expiresAtMs": ticket.expires_at_ms,
+                "asciiQr": render_ascii_qr(pair_uri), "revokedPendingCount": revoked_pending_count,
+                "conversationId": conv_id, "conversationTitle": str(binding["title"]),
+                "binding": serialize_binding_public(binding, host_label=host_label),
             },
         )
 
@@ -209,6 +208,7 @@ class LocalControlServer:
         )
         if not has_active_paired_devices(self.store):
             reset_adapter_session(self.adapter)
+            self.store.clear_binding_cli_session_id(None)
         return json_response_tuple(
             200,
             {
@@ -235,14 +235,12 @@ class LocalControlServer:
             else False
         )
         reset_adapter_session(self.adapter)
+        self.store.clear_binding_cli_session_id(None)
         return json_response_tuple(
             200,
             {
-                "ok": True,
-                "revokedCount": len(revoked_ids),
-                "revokedDeviceIds": revoked_ids,
-                "disconnectedWs": disconnected_ws,
-                "disconnectedRelay": disconnected_relay,
+                "ok": True, "revokedCount": len(revoked_ids), "revokedDeviceIds": revoked_ids,
+                "disconnectedWs": disconnected_ws, "disconnectedRelay": disconnected_relay,
             },
         )
 
@@ -252,26 +250,27 @@ class LocalControlServer:
         conv_id: str | None = None
         if raw_conv is not None:
             try:
-                conv_id = validate_conversation_id(raw_conv)
+                validate_conversation_id(raw_conv)
             except ValueError as exc:
                 raise CompanionValidationError(str(exc), code="invalid_request") from exc
+            conv_id = self._check_conv(raw_conv)
         reset_adapter_session(self.adapter, conversation_id=conv_id)
-        return json_response_tuple(
-            200,
-            {"ok": True, "reset": True, "conversationId": conv_id},
+        self.store.clear_binding_cli_session_id(conv_id)
+        return json_response_tuple(200, {"ok": True, "reset": True, "conversationId": conv_id})
+
+    def _check_conv(self, raw_conv: Any, *, require_active: bool = True) -> str:
+        eff = str(raw_conv or DEFAULT_CONVERSATION_ID).strip() or DEFAULT_CONVERSATION_ID
+        return check_dm_conversation_access(
+            self.store, eff, require_active=require_active, adapter=self.adapter, telemetry=self.telemetry
         )
 
     def _handle_session_status(self, query: dict[str, list[str]]) -> tuple[int, list[tuple[str, str]], bytes]:
-        conv_id = str((query.get("conversationId") or ["dm:default"])[0] or "dm:default").strip() or "dm:default"
-        if conv_id != "dm:default":
-            raise CompanionForbiddenError("Only dm:default conversation is permitted", code="forbidden_conversation_prefix")
+        conv_id = self._check_conv((query.get("conversationId") or [DEFAULT_CONVERSATION_ID])[0])
         return json_response_tuple(200, self.coordinator.get_status(conv_id))
 
     def _handle_session_handoff(self, body: bytes) -> tuple[int, list[tuple[str, str]], bytes]:
         data = parse_json_body(body, allow_empty=True)
-        conv_id = str(data.get("conversationId") or "dm:default").strip() or "dm:default"
-        if conv_id != "dm:default":
-            raise CompanionForbiddenError("Only dm:default conversation is permitted", code="forbidden_conversation_prefix")
+        conv_id = self._check_conv(data.get("conversationId"))
         grace_raw = data.get("graceSec", 10.0)
         try:
             grace_sec = float(grace_raw)
@@ -282,12 +281,20 @@ class LocalControlServer:
 
     def _handle_session_reclaim(self, body: bytes) -> tuple[int, list[tuple[str, str]], bytes]:
         data = parse_json_body(body, allow_empty=True)
-        conv_id = str(data.get("conversationId") or "dm:default").strip() or "dm:default"
-        if conv_id != "dm:default":
-            raise CompanionForbiddenError("Only dm:default conversation is permitted", code="forbidden_conversation_prefix")
+        conv_id = self._check_conv(data.get("conversationId"))
         raw_sid = data.get("cliSessionId")
         cli_sid = str(raw_sid).strip() if raw_sid is not None else None
-        return json_response_tuple(200, self.coordinator.reclaim(conv_id, cli_session_id=cli_sid))
+        out = self.coordinator.reclaim(conv_id, cli_session_id=cli_sid)
+        if cli_sid:
+            self.store.update_binding_cli_session_id(conv_id, cli_sid, ignore_missing=True)
+        return json_response_tuple(200, out)
+
+    def _handle_session_rebind(self, body: bytes) -> tuple[int, list[tuple[str, str]], bytes]:
+        data = parse_json_body(body)
+        return json_response_tuple(200, rebind_conversation_session(
+            self.store, self.adapter, data.get("conversationId") or DEFAULT_CONVERSATION_ID,
+            data.get("cliSessionId"), telemetry=self.telemetry,
+        ))
 
     def _handle_patch_config(self, body: bytes) -> tuple[int, list[tuple[str, str]], bytes]:
         data = parse_json_body(body)
@@ -322,15 +329,21 @@ class LocalControlServer:
     def _handle_send(self, body: bytes) -> tuple[int, list[tuple[str, str]], bytes]:
         data = parse_json_body(body)
         blocks = data.get("blocks")
+        if blocks is None and isinstance(data.get("text"), str) and data["text"].strip():
+            blocks = [{"type": "markdown_text", "payload": {"text": data["text"], "format": "markdown"}}]
         if not isinstance(blocks, list) or not blocks:
             raise CompanionValidationError("blocks must be a non-empty array")
         sender_role = str(data.get("senderRole") or "assistant").strip()
         if sender_role not in ("assistant", "system"):
             raise CompanionValidationError("senderRole must be assistant or system")
+        conv_id = self._check_conv(data.get("conversationId"))
+        if self.workspace_storage is not None:
+            self.workspace_storage.resolve_for_conversation(conv_id, require_ready=True)
         base_dir = resolve_optional_dir(data.get("baseDir"), "baseDir")
         asset_root = resolve_optional_dir(data.get("assetRoot"), "assetRoot")
         blocks, embedded_assets = ingest_markdown_blocks(
-            blocks, store=self.store, base_dir=base_dir, allowed_root=asset_root
+            blocks, store=self.store, base_dir=base_dir, allowed_root=asset_root,
+            conversation_id=(conv_id if self.workspace_storage is not None else None),
         )
         invocation_id = str(data.get("invocationId") or "").strip()
         if invocation_id and self.lan_server is not None:
@@ -356,7 +369,7 @@ class LocalControlServer:
             meta["noVoice"] = True
         sender_id = "system" if sender_role == "system" else f"agent:{cfg.node_id}"
         res = self.store.append_message(
-            conversation_id="dm:default",
+            conversation_id=conv_id,
             sender_id=sender_id,
             sender_role=sender_role,
             client_msg_id=client_msg_id,
@@ -365,12 +378,12 @@ class LocalControlServer:
             reply_to_msg_id=reply_to_msg_id,
             meta=meta or None,
         )
-        sent_ws = self.lan_server.emit_sync_hint(res.latest_seq) if self.lan_server is not None else 0
+        sent_ws = self.lan_server.emit_sync_hint(res.latest_seq, conversation_id=conv_id) if self.lan_server is not None else 0
         if sent_ws == 0 and self.relay_runner is not None:
             wakeup_fn = getattr(self.relay_runner, "notify_wakeup", None)
             if callable(wakeup_fn):
                 try:
-                    wakeup_fn(conversation_id="dm:default", latest_seq=res.latest_seq)
+                    wakeup_fn(conversation_id=conv_id, latest_seq=res.latest_seq)
                 except Exception:
                     pass
         return json_response_tuple(
@@ -387,6 +400,7 @@ class LocalControlServer:
 
     def _handle_status(self, body: bytes) -> tuple[int, list[tuple[str, str]], bytes]:
         data = parse_json_body(body)
+        conv_id = self._check_conv(data.get("conversationId"))
         snap = self.live_status.update_status(
             phase=str(data.get("phase") or ""),
             activity=str(data.get("activity") or ""),
@@ -394,13 +408,17 @@ class LocalControlServer:
             ttl_sec=data.get("ttlSec"),
             tool_name=str(data.get("toolName") or ""),
             pid=data.get("pid"),
+            conversation_id=conv_id,
         )
         if self.lan_server is not None:
-            self.lan_server.broadcast_ws_event({"type": "live_status_updated", "phase": snap["phase"]})
+            self.lan_server.broadcast_ws_event(
+                {"type": "live_status_updated", "conversationId": conv_id, "phase": snap["phase"]}
+            )
         return json_response_tuple(200, snap)
 
     def _handle_subagent(self, body: bytes) -> tuple[int, list[tuple[str, str]], bytes]:
         data = parse_json_body(body)
+        conv_id = self._check_conv(data.get("conversationId"))
         rec = self.live_status.upsert_subagent(
             subagent_id=str(data.get("id") or ""),
             role=str(data.get("role") or ""),
@@ -418,53 +436,64 @@ class LocalControlServer:
             parent_role=str(data.get("parentRole") or ""),
             tool_name=str(data.get("toolName") or ""),
             pid=data.get("pid"),
+            conversation_id=conv_id,
         )
         if self.lan_server is not None:
-            self.lan_server.broadcast_ws_event({"type": "live_status_updated", "subagentId": rec["id"]})
+            self.lan_server.broadcast_ws_event(
+                {"type": "live_status_updated", "conversationId": conv_id, "subagentId": rec["id"]}
+            )
         return json_response_tuple(200, {"ok": True, "item": rec})
 
-    def _handle_apps(self, method: str, path: str, body: bytes) -> tuple[int, list[tuple[str, str]], bytes]:
-        if self.miniapp_registry is None:
-            raise CompanionUnavailableError("Mini-app registry unavailable", code="service_unavailable")
-        if path == "/local/v1/apps":
-            if method == "GET":
-                items = []
-                for spec in self.miniapp_registry.list_apps():
-                    entry: dict[str, Any] = {
-                        "id": spec.id,
-                        "title": spec.title,
-                        "subtitle": spec.subtitle,
-                        "icon": spec.icon,
-                        "mode": spec.mode,
-                        "state": "static" if spec.mode == "static" else "unmanaged",
-                    }
-                    if self.supervisor is not None and spec.mode == "proxy" and spec.start_cmd:
-                        entry["state"] = self.supervisor.get_status(spec.id).state
-                    items.append(entry)
-                return json_response_tuple(200, {"ok": True, "items": items})
-            if method == "POST":
-                data = parse_json_body(body)
-                spec = self.miniapp_registry.register_app(data, overwrite=True)
-                return json_response_tuple(
-                    201,
-                    {"ok": True, "app": {"id": spec.id, "title": spec.title, "mode": spec.mode}},
-                )
-        m_del = _APP_DEL_RE.fullmatch(path)
-        if m_del and method == "DELETE":
-            app_id = unquote(m_del.group(1))
-            if self.supervisor is not None:
-                self.supervisor.stop_app(app_id)
-            removed = self.miniapp_registry.remove_app(app_id)
-            return json_response_tuple(200, {"ok": True, "deleted": removed, "id": app_id})
-        raise CompanionNotFoundError("Not found", code="not_found")
+    def _handle_apps(
+        self, method: str, path: str, body: bytes, *, query: dict[str, list[str]] | None = None, headers: Any = None
+    ) -> tuple[int, list[tuple[str, str]], bytes]:
+        return handle_local_apps_route(
+            method, path, query or {}, headers or (), body,
+            workspace_storage=self.workspace_storage,
+            miniapp_registry=self.miniapp_registry,
+            supervisor=self.supervisor,
+        )
+
+    def _handle_session_bind(self, body: bytes) -> tuple[int, list[tuple[str, str]], bytes]:
+        if self.workspace_storage is None:
+            raise CompanionUnavailableError("Workspace storage unavailable", code="service_unavailable")
+        data = parse_json_body(body)
+        cfg = self.config_store.load()
+        created, binding = self.workspace_storage.bind_conversation(
+            data, eff_display_name=self._effective_display_name(cfg),
+            eff_adapter=self._effective_adapter(cfg), adapter=self.adapter,
+        )
+        return json_response_tuple(201 if created else 200, {"ok": True, "created": created, "binding": binding})
+
+    def _handle_session_config(self, query: dict[str, list[str]]) -> tuple[int, list[tuple[str, str]], bytes]:
+        if self.workspace_storage is None:
+            raise CompanionUnavailableError("Workspace storage unavailable", code="service_unavailable")
+        all_flag = str((query.get("all") or [""])[0]).strip().lower() in ("1", "true", "yes")
+        raw_cid = (query.get("conversationId") or [None])[0]
+        return json_response_tuple(
+            200, self.workspace_storage.get_session_config(conversation_id=raw_cid, all_bindings=all_flag)
+        )
+
+    def _handle_index_rebuild(self, body: bytes) -> tuple[int, list[tuple[str, str]], bytes]:
+        data = parse_json_body(body, allow_empty=True)
+        rep = IndexRebuilder(self.config_store.data_dir, clock=self._clock, telemetry=self.telemetry).rebuild(
+            strict=bool(data.get("strict", False)), trigger="api_manual", store=self.store
+        )
+        return json_response_tuple(200, rep.to_dict())
 
     def _handle_health(self) -> tuple[int, list[tuple[str, str]], bytes]:
+        self.store.health_check()
         cfg = self.config_store.load()
-        managed_count = 0
-        if self.supervisor is not None and hasattr(self.supervisor, "list_statuses"):
-            managed_count = sum(
-                1 for st in self.supervisor.list_statuses() if getattr(st, "state", "") == "running"
+        if self.workspace_storage is not None:
+            managed_count = self.workspace_storage.total_running_managed_apps()
+            ws_hlth = self.workspace_storage.health_summary()
+        else:
+            managed_count = (
+                sum(1 for st in self.supervisor.list_statuses() if getattr(st, "state", "") == "running")
+                if (self.supervisor is not None and hasattr(self.supervisor, "list_statuses"))
+                else 0
             )
+            ws_hlth = {"indexStatus": "ready", "boundWorkspacesCount": 0, "degradedWorkspacesCount": 0}
         relay_state = "disconnected"
         if self.relay_runner is not None:
             raw_st = str(getattr(self.relay_runner, "state", "disconnected"))
@@ -473,17 +502,14 @@ class LocalControlServer:
         return json_response_tuple(
             200,
             {
-                "ok": True,
-                "version": __version__,
-                "mcpEnabled": self.mcp_enabled,
-                "nodeId": cfg.node_id,
-                "agentDisplayName": self._effective_display_name(cfg),
+                "ok": True, "version": __version__, "mcpEnabled": self.mcp_enabled,
+                "nodeId": cfg.node_id, "agentDisplayName": self._effective_display_name(cfg),
                 "adapter": self._effective_adapter(cfg),
                 "lanPort": self.lan_server.bound_port if self.lan_server is not None else cfg.lan_port,
-                "controlPort": self.bound_port,
-                "relayState": relay_state,
-                "managedAppsCount": managed_count,
-                "pairedDevicesCount": paired_count,
+                "controlPort": self.bound_port, "relayState": relay_state,
+                "managedAppsCount": managed_count, "pairedDevicesCount": paired_count,
+                "activeConversationsCount": self.store.count_active_bindings(),
+                **ws_hlth,
             },
         )
 
@@ -521,6 +547,27 @@ class LocalControlServer:
                 return self._handle_devices_revoke(body)
             if upper == "POST" and path == "/local/v1/devices/revoke-all":
                 return self._handle_devices_revoke_all(body)
+            if upper == "GET" and path == "/local/v1/conversations":
+                cfg = self.config_store.load()
+                return json_response_tuple(200, build_conversations_list_payload(
+                    self.store, self.live_status, self.coordinator, node_id=cfg.node_id,
+                    default_adapter=self._effective_adapter(cfg), workspace_storage=self.workspace_storage,
+                ))
+            m_cdel = _CONV_DEL_RE.fullmatch(path)
+            if m_cdel and upper == "DELETE":
+                return json_response_tuple(200, unbind_conversation(
+                    self.store, self.live_status, self.coordinator, self.adapter,
+                    unquote(m_cdel.group(1)), lan_server=self.lan_server,
+                    telemetry=self.telemetry, workspace_storage=self.workspace_storage,
+                ))
+            if upper == "POST" and path == "/local/v1/session/bind":
+                return self._handle_session_bind(body)
+            if upper == "GET" and path == "/local/v1/session/config":
+                return self._handle_session_config(query)
+            if upper == "POST" and path == "/local/v1/index/rebuild":
+                return self._handle_index_rebuild(body)
+            if upper == "POST" and path == "/local/v1/session/rebind":
+                return self._handle_session_rebind(body)
             if upper == "POST" and path == "/local/v1/session/reset":
                 return self._handle_session_reset(body)
             if upper == "GET" and path == "/local/v1/session/status":
@@ -532,7 +579,7 @@ class LocalControlServer:
             if upper == "POST" and path == "/local/v1/events/ingest":
                 return handle_local_event_ingest(self.store, self.coordinator, body)
             if upper == "POST" and path == "/local/v1/media":
-                return handle_media_upload(self.store, headers, body)
+                return handle_media_upload(self.store, headers, body, query=query, workspace_storage=self.workspace_storage)
             if upper == "PATCH" and path == "/local/v1/config":
                 return self._handle_patch_config(body)
             if upper == "POST" and path == "/local/v1/send":
@@ -542,18 +589,21 @@ class LocalControlServer:
             if upper == "POST" and path == "/local/v1/subagent":
                 return self._handle_subagent(body)
             if path == "/local/v1/apps" or path.startswith("/local/v1/apps/"):
-                return self._handle_apps(upper, path, body)
+                return self._handle_apps(upper, path, body, query=query, headers=headers)
             if path == "/local/v1/documents" or path.startswith("/local/v1/documents/"):
-                doc_resp = handle_documents_local_route(
-                    self.document_store, upper, path, query, body, media_store=self.store
+                hdr_pairs = list(headers.items()) if hasattr(headers, "items") else list(headers or ())
+                doc_resp = dispatch_documents_local_route(
+                    self.document_store, upper, path, query, body, validate_doc_id_fn=validate_doc_id,
+                    media_store=self.store, headers=hdr_pairs, workspace_storage=self.workspace_storage,
                 )
                 if doc_resp is not None:
                     return doc_resp
             if upper == "GET" and path == "/local/v1/inbox/pull":
-                timeout_raw = (query.get("timeout") or ["25"])[0]
-                wait_sec = max(0.0, min(60.0, float(timeout_raw)))
+                wait_sec = max(0.0, min(60.0, float((query.get("timeout") or ["25"])[0])))
+                raw_cid = (query.get("conversationId") or [None])[0]
+                conv_id = self._check_conv(raw_cid) if raw_cid else None
                 pull_fn = getattr(self.adapter, "pull", None)
-                items = pull_fn(wait_sec=wait_sec) if callable(pull_fn) else []
+                items = (pull_fn(wait_sec=wait_sec, conversation_id=conv_id) if conv_id else pull_fn(wait_sec=wait_sec)) if callable(pull_fn) else []
                 return json_response_tuple(200, {"ok": True, "items": items})
             if upper == "POST" and path == "/local/v1/inbox/ack":
                 data = parse_json_body(body)

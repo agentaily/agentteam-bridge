@@ -9,7 +9,7 @@ import secrets
 import threading
 import time
 from typing import Callable
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .crypto import E2EEError, compute_pub_fp16, decode_key_b64
 
@@ -24,6 +24,8 @@ _HEX_32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX_16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
 _PORT_RE = re.compile(r"^[0-9]{1,5}$")
 _WS_OR_HYPHEN_RE = re.compile(r"[\s-]+")
+_CONV_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$")
+DEFAULT_CONVERSATION_ID: str = "dm:default"
 
 
 class PairingError(E2EEError):
@@ -75,6 +77,7 @@ class PairTicket:
     created_at_ms: int
     expires_at_ms: int
     consumed: bool = False
+    conversation_id: str = DEFAULT_CONVERSATION_ID
 
 
 @dataclass(frozen=True)
@@ -154,6 +157,33 @@ def _validate_host_label(host_label: str) -> str:
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
         raise InvalidPairUriError("host_label contains control characters")
     return cleaned
+
+
+def _validate_dm_conversation_id(conversation_id: str) -> str:
+    if not isinstance(conversation_id, str) or not conversation_id or len(conversation_id) > 128 or conversation_id != conversation_id.strip():
+        raise PairingError("Invalid conversation_id", code="invalid_conversation_id", http_status=400)
+    parts = conversation_id.split(":")
+    if len(parts) != 2 or parts[0] != "dm" or not parts[1]:
+        raise PairingError("Only dm:* conversation_id is permitted", code="invalid_conversation_id", http_status=400)
+    seg = parts[1]
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in seg) or not _CONV_SEGMENT_RE.fullmatch(seg):
+        raise PairingError("Invalid dm conversation_id segment", code="invalid_conversation_id", http_status=400)
+    dec = seg
+    for _ in range(3):
+        nxt = unquote(dec)
+        if nxt == dec:
+            break
+        dec = nxt
+    if any(("\x00" in c or ".." in c or "/" in c or "\\" in c or ":" in c or "vault" in c.lower()) for c in (seg, dec)):
+        raise PairingError("Forbidden token in conversation_id", code="invalid_conversation_id", http_status=400)
+    return conversation_id
+
+
+def validate_pair_envelope_params(
+    *, host: str, port: int, node_pub_raw: bytes, host_label: str = ""
+) -> tuple[str, int, str, str]:
+    """Validate pairing host, port, node public key, and label without issuing a ticket."""
+    return _validate_host(host), _validate_port(port), compute_node_pub_fp16(node_pub_raw), _validate_host_label(host_label)
 
 
 def encode_pair_uri(
@@ -251,8 +281,9 @@ class PairingManager:
         chars = "".join(secrets.choice(SHORT_CODE_ALPHABET) for _ in range(8))
         return f"{chars[:4]}-{chars[4:]}"
 
-    def create_pair_code(self, *, ttl_sec: int | None = None) -> PairTicket:
-        """Issue a fresh single-use PairTicket bounded by TTL."""
+    def create_pair_code(self, *, ttl_sec: int | None = None, conversation_id: str = DEFAULT_CONVERSATION_ID) -> PairTicket:
+        """Issue a fresh single-use PairTicket bounded by TTL and bound to a dm:* conversation."""
+        valid_cid = _validate_dm_conversation_id(conversation_id)
         ttl = self._default_ttl_sec if ttl_sec is None else max(1, min(600, int(ttl_sec)))
         now_ms = int(self._clock() * 1000)
         ticket = PairTicket(
@@ -261,6 +292,7 @@ class PairingManager:
             created_at_ms=now_ms,
             expires_at_ms=now_ms + ttl * 1000,
             consumed=False,
+            conversation_id=valid_cid,
         )
         with self._lock:
             self._tickets[ticket.pair_code] = ticket
@@ -305,20 +337,15 @@ class PairingManager:
         return revoked
 
     def build_pair_envelope(
-        self,
-        *,
-        host: str,
-        port: int,
-        node_pub_raw: bytes,
-        host_label: str = "",
-        ttl_sec: int | None = None,
+        self, *, host: str, port: int, node_pub_raw: bytes, host_label: str = "",
+        ttl_sec: int | None = None, conversation_id: str = DEFAULT_CONVERSATION_ID,
     ) -> tuple[PairTicket, str, str]:
         """Validate host/key parameters, issue a ticket, and return (ticket, fp16, pair_uri)."""
-        fp16 = compute_node_pub_fp16(node_pub_raw)
-        valid_host = _validate_host(host)
-        valid_port = _validate_port(port)
-        valid_label = _validate_host_label(host_label)
-        ticket = self.create_pair_code(ttl_sec=ttl_sec)
+        valid_cid = _validate_dm_conversation_id(conversation_id)
+        valid_host, valid_port, fp16, valid_label = validate_pair_envelope_params(
+            host=host, port=port, node_pub_raw=node_pub_raw, host_label=host_label
+        )
+        ticket = self.create_pair_code(ttl_sec=ttl_sec, conversation_id=valid_cid)
         pair_uri = encode_pair_uri(
             host=valid_host,
             port=valid_port,
@@ -348,5 +375,6 @@ __all__ = [
     "decode_pair_uri",
     "encode_pair_uri",
     "normalize_short_code",
+    "validate_pair_envelope_params",
     "verify_node_pub_fingerprint",
 ]

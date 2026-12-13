@@ -331,9 +331,12 @@ def ingest_markdown_assets(
     return MarkdownAssetIngestionResult(markdown=out, assets=tuple(assets))
 
 
-def make_store_media_uploader(store: Any) -> MediaUploaderFn:
+def make_store_media_uploader(store: Any, *, conversation_id: str | None = None) -> MediaUploaderFn:
     def _upload(raw_bytes: bytes, mime_type: str) -> dict[str, Any]:
-        rec = store.save_media(raw_bytes=raw_bytes, mime_type=mime_type)
+        if conversation_id is not None:
+            rec = store.save_media(raw_bytes=raw_bytes, mime_type=mime_type, conversation_id=conversation_id)
+        else:
+            rec = store.save_media(raw_bytes=raw_bytes, mime_type=mime_type)
         return {"mediaId": rec.media_id, "url": f"/api/v1/media/{rec.media_id}", "deduplicated": bool(rec.deduplicated)}
     return _upload
 
@@ -341,8 +344,9 @@ def make_store_media_uploader(store: Any) -> MediaUploaderFn:
 def ingest_markdown_blocks(
     blocks: Sequence[Mapping[str, Any]], *, store: Any,
     base_dir: Path | None = None, allowed_root: Path | None = None,
+    conversation_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    uploader = make_store_media_uploader(store)
+    uploader = make_store_media_uploader(store, conversation_id=conversation_id)
     out_blocks, all_assets = [], []
     for blk in blocks:
         blk_copy = dict(blk)

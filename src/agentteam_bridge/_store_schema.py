@@ -14,8 +14,25 @@ from .protocol_v1 import SCHEMA_VERSION
 MAX_MEDIA_BYTES: int = 25 * 1024 * 1024
 
 INIT_SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS index_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS document_index (
+    workspace_key TEXT NOT NULL,
+    doc_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    doc_type TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_key, doc_id)
+);
+CREATE INDEX IF NOT EXISTS idx_document_index_doc_id
+    ON document_index(doc_id);
 CREATE TABLE IF NOT EXISTS conversations (
     conversation_id TEXT PRIMARY KEY,
+    workspace_key TEXT NOT NULL DEFAULT 'ws_fallback',
     latest_seq INTEGER NOT NULL DEFAULT 0,
     max_epoch_ms INTEGER NOT NULL DEFAULT 0,
     reset_generation INTEGER NOT NULL DEFAULT 0,
@@ -23,6 +40,7 @@ CREATE TABLE IF NOT EXISTS conversations (
 );
 CREATE TABLE IF NOT EXISTS messages (
     msg_id TEXT PRIMARY KEY,
+    workspace_key TEXT NOT NULL DEFAULT 'ws_fallback',
     conversation_id TEXT NOT NULL,
     client_msg_id TEXT NOT NULL,
     seq INTEGER NOT NULL,
@@ -43,23 +61,30 @@ CREATE INDEX IF NOT EXISTS idx_messages_conv_seq
     ON messages(conversation_id, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_conv_eff_seq
     ON messages(conversation_id, effective_seq);
+CREATE INDEX IF NOT EXISTS idx_messages_ws_conv_eff_seq
+    ON messages(workspace_key, conversation_id, effective_seq);
 CREATE INDEX IF NOT EXISTS idx_messages_conv_reply
     ON messages(conversation_id, reply_to_msg_id);
 CREATE TABLE IF NOT EXISTS favorites (
-    message_id TEXT PRIMARY KEY,
+    workspace_key TEXT NOT NULL DEFAULT 'ws_fallback',
+    message_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
     category TEXT NOT NULL,
     summary_json TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (workspace_key, message_id)
 );
 CREATE TABLE IF NOT EXISTS quick_phrases (
-    id TEXT PRIMARY KEY,
+    workspace_key TEXT NOT NULL DEFAULT 'ws_fallback',
+    id TEXT NOT NULL,
     text TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL,
-    deleted INTEGER NOT NULL DEFAULT 0
+    deleted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (workspace_key, id)
 );
 CREATE TABLE IF NOT EXISTS media_objects (
     media_id TEXT PRIMARY KEY,
+    workspace_key TEXT NOT NULL DEFAULT 'ws_fallback',
     sha256 TEXT NOT NULL,
     mime_type TEXT NOT NULL,
     size_bytes INTEGER NOT NULL,
@@ -68,6 +93,8 @@ CREATE TABLE IF NOT EXISTS media_objects (
 );
 CREATE INDEX IF NOT EXISTS idx_media_objects_sha256_mime
     ON media_objects(sha256, mime_type);
+CREATE INDEX IF NOT EXISTS idx_media_objects_ws_sha256_mime
+    ON media_objects(workspace_key, sha256, mime_type);
 CREATE TABLE IF NOT EXISTS paired_devices (
     device_id TEXT PRIMARY KEY,
     device_name TEXT NOT NULL,
@@ -96,6 +123,26 @@ CREATE TABLE IF NOT EXISTS ingested_events (
 );
 CREATE INDEX IF NOT EXISTS idx_ingested_events_exp
     ON ingested_events(expires_at_ms);
+CREATE TABLE IF NOT EXISTS session_bindings (
+    conversation_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    adapter_kind TEXT NOT NULL DEFAULT '',
+    adapter_preset TEXT NOT NULL DEFAULT '',
+    cli_session_id TEXT NOT NULL DEFAULT '',
+    local_cwd TEXT NOT NULL DEFAULT '',
+    workspace_root TEXT NOT NULL DEFAULT '',
+    data_dir_override TEXT NOT NULL DEFAULT '',
+    workspace_key TEXT NOT NULL DEFAULT 'ws_fallback',
+    workspace_status TEXT NOT NULL DEFAULT 'ready',
+    cwd_label TEXT NOT NULL DEFAULT '',
+    terminal_meta_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    last_active_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_bindings_status_active
+    ON session_bindings(status, last_active_at_ms DESC);
 """
 
 
@@ -117,6 +164,7 @@ class MediaRecord:
     rel_path: str
     created_at_ms: int
     deduplicated: bool = False
+    workspace_key: str = "ws_fallback"
 
 
 class _SingleflightSlot:

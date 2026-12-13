@@ -4,10 +4,22 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import os
 import sys
 from typing import Any, Mapping
+from urllib.parse import quote
 
 from .config import ConfigStore
+
+
+def resolve_conversation_id_arg(raw_arg: str | None, *, default: str = "dm:default") -> str:
+    """Resolve conversation ID with priority: explicit --conversation > AGENTTEAM_CONVERSATION_ID > default."""
+    if raw_arg is not None and str(raw_arg).strip():
+        return str(raw_arg).strip()
+    env_val = os.environ.get("AGENTTEAM_CONVERSATION_ID", "").strip()
+    if env_val:
+        return env_val
+    return default
 
 
 class CliArgumentConflictError(ValueError):
@@ -113,6 +125,20 @@ def cmd_pair(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
         payload["lanHost"] = args.lan_host
     if getattr(args, "revoke_pending", False):
         payload["revokePending"] = True
+    if getattr(args, "new", False):
+        payload["newConversation"] = True
+    if getattr(args, "name", ""):
+        payload["title"] = str(args.name)
+    if getattr(args, "cwd", ""):
+        payload["cwd"] = str(args.cwd)
+    if getattr(args, "workspace", ""):
+        payload["workspaceRoot"] = str(args.workspace)
+    if getattr(args, "workspace_data_dir", ""):
+        payload["dataDirOverride"] = str(args.workspace_data_dir)
+    if getattr(args, "session_id", ""):
+        payload["cliSessionId"] = str(args.session_id)
+    if getattr(args, "conversation", ""):
+        payload["conversationId"] = str(args.conversation)
     st, data = control_request(cfg_store, "POST", "/local/v1/pair/create", payload)
     if st != 201:
         print(json.dumps(data, ensure_ascii=False), file=sys.stderr)
@@ -124,9 +150,46 @@ def cmd_pair(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
         print(f"\nShort Code : {data.get('shortCode', '')}")
         print(f"Pair URI   : {data.get('pairUri', '')}")
         print(f"Fingerprint: {data.get('fp', '')}")
+        if data.get("conversationId"):
+            print(f"Conversation: {data['conversationId']} ({data.get('conversationTitle', '')})")
         if data.get("revokedPendingCount"):
             print(f"Revoked Old: {data['revokedPendingCount']}")
     return 0
+
+
+def cmd_conversations(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
+    action = getattr(args, "conversations_action", None)
+    as_json = bool(getattr(args, "json", False))
+    if action == "list":
+        st, data = control_request(cfg_store, "GET", "/local/v1/conversations")
+        if st != 200:
+            print(json.dumps(data, ensure_ascii=False), file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            items = data.get("items") or []
+            if not items:
+                print("No active conversations.")
+            for it in items:
+                print(
+                    f"{it.get('conversationId', '')}\t{it.get('title', '')}\t"
+                    f"cwd={it.get('cwdLabel', '')}\tseq={it.get('latestSeq', 0)}\t"
+                    f"phase={it.get('livePhase', 'idle')}"
+                )
+        return 0
+    if action == "remove":
+        cid = str(args.conversation_id)
+        st, data = control_request(cfg_store, "DELETE", f"/local/v1/conversations/{quote(cid, safe='')}")
+        if st != 200:
+            print(json.dumps(data, ensure_ascii=False), file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            print(f"Unbound {data.get('conversationId', cid)} (wasActive={data.get('wasActive')})")
+        return 0
+    return 2
 
 
 def cmd_devices(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
@@ -186,9 +249,11 @@ def cmd_devices(args: argparse.Namespace, cfg_store: ConfigStore) -> int:
 __all__ = [
     "CliArgumentConflictError",
     "ControlPlaneUnreachableError",
+    "cmd_conversations",
     "cmd_devices",
     "cmd_pair",
     "control_request",
     "emit_cli_error",
     "resolve_control_port_from_args",
+    "resolve_conversation_id_arg",
 ]
